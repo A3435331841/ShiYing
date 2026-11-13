@@ -1,3 +1,9 @@
+"""发行版本与源码运行指纹计算。
+
+扫描入口脚本、依赖清单、app/ 源码与静态资源生成稳定 build id，供 /api/health
+判断 restart_required。纯文件读取与哈希，无可变状态，主进程与工作线程均可调用。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -5,7 +11,7 @@ from pathlib import Path
 
 
 APP_ID = "shiying-local-downloader"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 

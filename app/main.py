@@ -1,3 +1,10 @@
+"""FastAPI 应用入口：配置、环境自检、任务 API、SSE 与静态资源路由总装。
+
+主进程运行在 127.0.0.1 回环端口，请求处理可进入后台工作线程；所有对外
+异常经 safe_external_error_message() 脱敏，同源与 Host 校验防止跨站写入。
+主要调用方为启动脚本与本机 Web UI。
+"""
+
 from __future__ import annotations
 
 import asyncio

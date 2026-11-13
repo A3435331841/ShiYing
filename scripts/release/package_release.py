@@ -22,6 +22,11 @@ EXCLUDE_DIRS = {
     "releases",
     "backups",
     "graphify-out",
+    # 运行态数据与审计快照：可能包含下载中的媒体、截图与工具痕迹，
+    # 与 AGENTS.md「个人数据与运行态隔离」红线一致，绝不进源码发行包。
+    "cache",
+    "artifacts",
+    "审计产物",
 }
 
 EXCLUDE_SUFFIXES = {
@@ -33,6 +38,10 @@ EXCLUDE_SUFFIXES = {
     ".pem",
     ".key",
     ".env",
+    # 扩展打包产物与证书/私钥容器不是源码，随包分发无收益且带来凭据风险。
+    ".crx",
+    ".p12",
+    ".cer",
 }
 
 

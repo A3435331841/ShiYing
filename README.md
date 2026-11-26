@@ -7,7 +7,7 @@
 [![Python Version](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/Framework-FastAPI-teal.svg)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/Tests-2000%2B%20Passing-brightgreen.svg)](tests/)
+[![Tests](https://github.com/A3435331841/ShiYing/actions/workflows/tests.yml/badge.svg)](https://github.com/A3435331841/ShiYing/actions/workflows/tests.yml)
 
 [功能特性](#-功能特性) • [支持平台](#-支持平台) • [快速上手](#-快速上手) • [代码架构](#-代码架构) • [使用说明](docs/guides/拾影使用说明.md) • [许可证](LICENSE)
 
@@ -23,17 +23,18 @@
 - **不重编码**：直接保存平台分发的原始字节；音视频分离的流仅用 FFmpeg 做无损封装合并（remux），不降低画质。
 - **自动探测最高可用画质**：绕过网页端的低清占位，优先获取平台当前提供的最高规格流。
 - **结构化归档**：按作者建立文件夹，文件名以发布日期开头，多图与实况照片自动排号。
-- **单机完全受控**：任务状态与下载内容全在本地，不上传云端，不收集用户数据。
+- **本地优先**：任务状态与下载内容保存在本机；只有主动启用 AI 搜索时，才会把查询文字或图片发送到你配置的兼容 AI 服务。
 
 ---
 
 ## ⚡ 功能特性
 
 - **原画下载**：优先使用原图与原画视频流，拒绝网页端低码率转码；音视频分离轨通过 FFmpeg 无损合并。
+- **AI 搜索**：描述想找的内容或上传图片，在 B站、YouTube、小红书、抖音、快手搜索候选作品，勾选后直接进入下载流程；理解层使用 Agnes（OpenAI 兼容）免费 Key，搜索走各平台自己的网页接口与登录态，不复制第三方代码。
 - **实况照片配对**：小红书、抖音的 Live Photo 静态图与同名动态 MP4 保证同一 stem 成对落盘，避免错位或丢动态轨。
-- **断点续传与内容去重**：支持 HTTP Range 分块断点续传；本地文件存在时做分块全字节比对，内容相同安全复用，不同则自动递增编号，不盲目覆盖。
+- **断点续传与内容去重**：支持 HTTP Range 分块断点续传；不同任务使用隔离的临时文件与文件锁，媒体字节持久化后才写断点状态；本地文件存在时做分块全字节比对，内容相同安全复用，不同则自动递增编号，不盲目覆盖。
 - **本地凭据保护**：Windows 下的敏感配置调用系统 DPAPI 保护；打开文件做后缀白名单与路径校验。
-- **可靠的单实例与启停**：通过 Windows 互斥锁（Mutex）与进程看门狗保证单实例运行；退出时安全回收子进程，不遗留后台孤儿。
+- **可靠的单实例与启停**：通过项目锁、运行身份记录与进程看门狗校验启停；显式退出时会回收已登记的后台进程，关窗后下载继续运行是有意设计。
 - **清晰的错误提示**：明确区分限流、验证码、登录失效、接口变动与网络错误，不把所有失败都笼统报成「下载失败」。
 
 ---
@@ -50,6 +51,8 @@
 | **YouTube** | 常规视频 / Shorts / 播放列表 / 频道 | 基于 yt-dlp 与 Deno 执行签名挑战 | 提取高分辨率分离流并合成 |
 | **微信视频号** | 单作品私有流 | 本地会话桥接，头部 ISAAC64 解密 | 凭据 DPAPI 加密，解密流经 FFprobe 校验 |
 
+> **接入 ≠ 全部链接可下载**。登录、私密、删除、风控与平台改版都会影响结果；各平台的当前实测验收状态（哪些已完成真机下载验收、哪些依赖登录态）以[《使用说明 · 平台实际范围》](docs/guides/拾影使用说明.md#平台实际范围)为准，此处不再逐项宣传。
+
 ---
 
 ## 🚀 快速上手
@@ -60,8 +63,11 @@
 - **FFmpeg / FFprobe**（加入系统 PATH，用于音视频合并与画质探测）
 
 ### Windows（推荐）
-在项目根目录下双击运行：
-- **`启动拾影.bat`**：启动服务并在默认浏览器打开 `http://127.0.0.1:8766`。
+
+**免装环境**：从仓库 [Releases](https://github.com/A3435331841/ShiYing/releases) 下载便携包 zip（解压即用）或安装程序（`scripts/release/build_exe.py --installer` 可自行构建），自带 FFmpeg/Deno，无需安装 Python。
+
+**源码方式**：在项目根目录下双击运行：
+- **`启动拾影.bat`**：启动服务并优先打开独立桌面窗口；WebView2 不可用时回退到默认浏览器，地址为 `http://127.0.0.1:8766`。
 - **`停止拾影.bat`**：安全停机，释放端口与互斥锁。
 
 ### macOS / Linux
@@ -85,22 +91,27 @@ chmod +x scripts/unix/start.sh
                                                   │
                  ┌────────────────────────────────┴──────────────────────────────┐
                  ▼                                                               ▼
-      [app/manager/ 任务状态中心]                                    [平台接入模块]
-      ├─ core.py (任务增删改查)                                       ├─ platforms.py (统一平台元数据与分发)
-      ├─ lifecycle.py (状态变迁与流转)                                ├─ xiaohongshu.py / douyin.py
-      ├─ douyin_profile.py (抖音主页分页)                             ├─ kuaishou.py / bilibili_opus.py
-      └─ xiaohongshu.py (小红书主页滚动)                              └─ wechat.py / wechat_isaac.py
+      [app/manager/ 任务状态中心]                                    [七平台 Provider SPI]
+      ├─ core.py (任务增删改查)                                       ├─ platforms/registry.py (统一注册)
+      ├─ lifecycle.py (状态变迁与流转)                                 ├─ douyin/ selected_douyin/ xiaohongshu/
+      ├─ douyin_profile.py (抖音主页分页)                             ├─ kuaishou/ bilibili/ youtube/ wechat/
+      └─ xiaohongshu.py (小红书主页滚动)                              └─ engine_backed.py (复用现有解析引擎)
                  │                                                               │
                  └────────────────────────────────┬──────────────────────────────┘
                                                   ▼
                                       [app/engine/ 下载传输引擎]
                                       ├─ core.py (MediaDownloader 门面与调度)
                                       ├─ transfer.py (Range 分块下载与网络重试)
-                                      ├─ naming.py (跨平台文件名清洗与长度截断)
-                                      └─ file_publish.py (全字节比对去重与原子落盘)
+                                      └─ naming.py (跨平台文件名清洗与长度截断)
 ```
 
+`app/file_publish.py` 负责全字节比对去重与原子落盘，位于 `app/` 根目录（不属于 `app/engine/`），由下载传输链路调用。
+
 兼容说明：`app/downloader.py` 和 `app/task_manager.py` 保留为兼容门面，旧的导入通路和测试调用不受影响。
+
+七个平台的 Provider 已统一注册，预览与正式任务发现均通过同一 SPI 链路；平台解析、签名、流选择等既有实现仍由 `MediaDownloader` 及各平台模块执行，Provider 负责契约适配与委托，不重复实现解析器。
+
+`app/search/` 是 AI 搜索子系统（描述/图片 → 各平台关键词 → 候选链接 → 复用下载流程），按可抽离包设计：不依赖 Web 层，配置与密钥注入，可用 `python -m app.search --json "关键词"` 独立调用。
 
 ---
 

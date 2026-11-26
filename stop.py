@@ -16,7 +16,7 @@ from typing import Any, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from app.build_info import APP_ID
+from app.build_info import APP_ID, project_root_for
 from app.launcher_control import (
     InvalidLauncherRecordError,
     LauncherRecord,
@@ -37,7 +37,7 @@ from app.runtime import (
 HOST = "127.0.0.1"
 LEGACY_PORT = 8765
 DEFAULT_STOP_TIMEOUT_SECONDS = 150.0
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = project_root_for(Path(__file__).resolve().parent)
 DEFAULT_RUNTIME_DIR = PROJECT_ROOT / "data" / "runtime"
 _MAX_RESPONSE_BYTES = 16_384
 _RUN_PY_TOKEN = re.compile(r"(?:^|[\\/])run\.py$")
@@ -784,27 +784,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Original Media Downloader is not running on port {args.port}.")
     else:
         print(f"Original Media Downloader stopped on port {args.port}.")
-
-    if sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            import ctypes
-            from ctypes import wintypes
-            user32 = ctypes.windll.user32
-            title = "拾影 · 视频下载工具"
-            def enum_proc(hwnd, lParam):
-                if user32.IsWindowVisible(hwnd):
-                    length = user32.GetWindowTextLengthW(hwnd)
-                    if length > 0:
-                        buf = ctypes.create_unicode_buffer(length + 1)
-                        user32.GetWindowTextW(hwnd, buf, length + 1)
-                        if buf.value == title:
-                            class_buf = ctypes.create_unicode_buffer(256)
-                            user32.GetClassNameW(hwnd, class_buf, 256)
-                            if "TabProxyWindow" not in class_buf.value:
-                                user32.PostMessageW(hwnd, 0x0010, 0, 0)
-                return True
-            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-            user32.EnumWindows(WNDENUMPROC(enum_proc), 0)
 
     return 0
 

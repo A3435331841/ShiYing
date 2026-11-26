@@ -89,7 +89,7 @@ from .douyin_media import DouyinMediaMixin
 from .douyin_probe import DouyinProbeMixin
 from .naming import NamingMixin
 from .platform_items import PlatformItemsMixin
-from .transfer import TransferMixin
+from .transfer import TransferMixin, direct_transfer_scope
 
 
 class MediaDownloader(
@@ -121,15 +121,123 @@ class MediaDownloader(
         self.config = config or DownloaderConfig()
         self.discovery_callback = discovery_callback
         self._douyin_probe_context = threading.local()
+    # AI 搜索依赖的 yt-dlp 内置搜索 extractor；快手/抖音/小红书走浏览器拦截，
+    # 不在此处（见 app/search/backends/browser.py）。
+    _SEARCH_PREFIXES = {
+        Platform.BILIBILI: "bilisearch",
+        Platform.YOUTUBE: "ytsearch",
+    }
+    def search(self, query: str, platform: Platform, limit: int = 10) -> list[dict[str, Any]]:
+        """按关键词搜索平台作品，返回 yt-dlp 扁平条目（不做逐条完整解析）。
+
+        Args:
+            query: 搜索关键词（各平台已定制过的短词）。
+            platform: 仅支持 BILIBILI / YOUTUBE（其余平台返回 DiscoveryError）。
+            limit: 返回条数上限，内部裁剪到 1..30。
+
+        Returns:
+            原样条目字典列表；字段名由 yt-dlp extractor 决定，调用方负责规范化。
+        """
+        query = (query or "").strip()
+        if not query:
+            raise DiscoveryError(
+                "搜索关键词为空", issue_code=SiteIssueCode.LOCAL_CONFIGURATION
+            )
+        prefix = self._SEARCH_PREFIXES.get(platform)
+        if prefix is None:
+            raise DiscoveryError(
+                f"{platform.value} 不支持 yt-dlp 搜索",
+                issue_code=SiteIssueCode.LOCAL_CONFIGURATION,
+            )
+        limit = max(1, min(int(limit), 30))
+        pseudo_url = f"{prefix}{limit}:{query}"
+        logger = _YdlLogger(None)
+
+        def operation(use_cookies: bool) -> list[dict[str, Any]]:
+            options = self._base_options(use_cookies)
+            options.update(
+                {
+                    "skip_download": True,
+                    "extract_flat": "in_playlist",
+                    "playlistend": limit,
+                    "ignoreerrors": False,
+                    "logger": logger,
+                }
+            )
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(pseudo_url, download=False)
+            entries = (info or {}).get("entries") or []
+            return [entry for entry in entries if isinstance(entry, dict)]
+        entries, _ = self._run_with_cookie_fallback(operation, url=pseudo_url)
+        return entries[:limit]
+    def _xiaohongshu_cookie_profile(self) -> str | None:
+        """XHS 浏览器 Cookie 来源：显式 Chrome profile 优先，其次搜索 Profile。"""
+
+        if self.config.cookie_browser is None and self._search_profile_available():
+            return str(self.config.search_profile_dir)
+        return self.config.cookie_profile
+
     def _xiaohongshu_browser_cookies_enabled(self) -> bool:
         if self.config.cookie_browser is None:
-            return False
+            # 没有显式 Chrome Cookie 但搜索 Profile 有登录态时，同样视作可用。
+            return self._search_profile_available()
         if self.config.cookie_browser != "chrome":
             raise TemporaryAccessError(XIAOHONGSHU_COOKIE_BROWSER_ERROR)
         if not str(self.config.cookie_profile or "").strip():
             raise TemporaryAccessError(XIAOHONGSHU_COOKIE_PROFILE_ERROR)
         return True
+    def _douyin_cookie_profile(self) -> str | None:
+        """抖音浏览器 Cookie 来源：显式 Chrome profile 优先，其次搜索 Profile。
+
+        抖音主页/短链发现要求登录态；AI 搜索登录保存在独立 search-profile 中，
+        匿名任务没有显式 Chrome Cookie 时应复用它，否则明明有登录态却报 needs_auth。
+        """
+
+        if self.config.cookie_browser is None and self._search_profile_available():
+            return str(self.config.search_profile_dir)
+        return self.config.cookie_profile
+
+    def _douyin_browser_cookies_enabled(self) -> bool:
+        if self.config.cookie_browser is None:
+            return self._search_profile_available()
+        return self.config.cookie_browser == "chrome"
+
+    def _kuaishou_cookie_profile(self) -> str | None:
+        """快手浏览器 Cookie 来源：显式 Chrome profile 优先，其次搜索 Profile。
+
+        快手主页/合集发现要求网页登录态；AI 搜索登录保存在独立 search-profile
+        中（含 userId/passToken 等），匿名任务没有显式 Chrome Cookie 时应复用，
+        否则明明有登录态却报 needs_auth。
+        """
+
+        if self.config.cookie_browser is None and self._search_profile_available():
+            return str(self.config.search_profile_dir)
+        return self.config.cookie_profile
+
+    def _kuaishou_browser_cookies_enabled(self) -> bool:
+        if self.config.cookie_browser is None:
+            return self._search_profile_available()
+        return self.config.cookie_browser == "chrome"
     def download_item(
+        self,
+        item: DownloadItem,
+        platform: Platform,
+        output_dir: str | Path,
+        *,
+        callback: EventCallback | None = None,
+        should_cancel: CancelCallback | None = None,
+    ) -> DownloadOutcome:
+        job_id = str(item.metadata.get("_job_id") or "direct")
+        with direct_transfer_scope(f"{job_id}:{item.id}"):
+            return self._download_item(
+                item,
+                platform,
+                output_dir,
+                callback=callback,
+                should_cancel=should_cancel,
+            )
+
+    def _download_item(
         self,
         item: DownloadItem,
         platform: Platform,
@@ -204,8 +312,19 @@ class MediaDownloader(
             callback=callback,
             should_cancel=should_cancel,
         )
+    def _search_profile_available(self) -> bool:
+        profile = getattr(self.config, "search_profile_dir", None)
+        return bool(profile and Path(profile).is_dir())
+
     def _cookie_options(self, use_cookies: bool) -> dict[str, Any]:
-        if not use_cookies or not self.config.cookie_browser:
+        if not use_cookies:
+            return {}
+        # 没有显式 Chrome Cookie 时复用 AI 搜索的登录 Profile。yt-dlp 支持把
+        # 绝对 profile 路径作为 cookiesfrombrowser 的第二个参数，这样搜索到的
+        # 笔记/视频能带已登录会话下载，而不是只能匿名（匿名大多落到 404）。
+        if not self.config.cookie_browser and self._search_profile_available():
+            return {"cookiesfrombrowser": ("chrome", str(self.config.search_profile_dir))}
+        if not self.config.cookie_browser:
             return {}
         value: tuple[str, ...]
         if self.config.cookie_profile:
@@ -231,7 +350,8 @@ class MediaDownloader(
         *,
         url: str,
     ) -> tuple[Any, bool]:
-        use_cookies = bool(self.config.cookie_browser)
+        # 搜索 Profile 也是有效的 Cookie 来源，需一并纳入「是否尝试带 Cookie」。
+        use_cookies = bool(self.config.cookie_browser) or self._search_profile_available()
         try:
             return operation(use_cookies), False
         except DownloadCancelled:

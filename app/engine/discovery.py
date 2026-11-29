@@ -80,6 +80,63 @@ from ..xiaohongshu import parse_note as parse_xhs_note
 from .common import *  # noqa: F401,F403
 
 
+class _ShortEdgeFormatSelector:
+    """yt-dlp 可调用 format 选择器：按短边上限过滤后再交由内建选择器择优。
+
+    yt-dlp 的 format 串只认识 height（竖屏时是长边），无法表达
+    min(width, height)。若在串里写 height<=N，竖屏 1080x1920 在 1080p 档会被
+    误降到 480p，而在 720p/480p 档因没有候选落入未受限兜底串、反下载最高画质。
+    这里改用可调用 format：在 _select_formats 阶段按短边过滤，再委托内建
+    选择器；有已知尺寸的视频流但都不符合档位时返回空选择，让 yt-dlp 明确失败。
+    站点完全没有提供宽高元数据时无法按短边判断，退化为原画档的内建选择，
+    避免显式档位反而比原画档更容易失败。
+    """
+
+    def __init__(self, max_short_edge: int, spec: str = "bv*+ba/b") -> None:
+        self.max_short_edge = max_short_edge
+        self.spec = spec
+        self._ydl: YoutubeDL | None = None
+
+    def bind(self, ydl: YoutubeDL) -> None:
+        # YoutubeDL 构造时只保存可调用 format，真正的格式选择发生在
+        # extract_info/process_ie_result 阶段，因此可在构造后绑定实例。
+        self._ydl = ydl
+
+    def __call__(self, context: dict[str, Any]) -> list[dict[str, Any]]:
+        if self._ydl is None:
+            raise RuntimeError("short-edge format selector was not bound to YoutubeDL")
+        formats = list(context.get("formats") or [])
+
+        def dimensions(fmt: dict[str, Any]) -> tuple[int, int]:
+            try:
+                return int(fmt.get("width") or 0), int(fmt.get("height") or 0)
+            except (TypeError, ValueError):
+                return 0, 0
+
+        def within_cap(fmt: dict[str, Any]) -> bool:
+            width, height = dimensions(fmt)
+            if width <= 0 or height <= 0:
+                # 音频/未标尺寸的流保留供合并；不能因此放宽视频画质上限。
+                return True
+            return min(width, height) <= self.max_short_edge
+
+        def has_dimensions(fmt: dict[str, Any]) -> bool:
+            width, height = dimensions(fmt)
+            return width > 0 and height > 0
+
+        selector = self._ydl.build_format_selector(self.spec)
+        if not any(has_dimensions(fmt) for fmt in formats):
+            # 站点根本没有给出任何宽高（纯音频、未标尺寸的合并单文件）：
+            # 没有短边可判，保持原画档行为，避免显式档位引入回归。
+            return list(selector(context))
+        eligible = [fmt for fmt in formats if within_cap(fmt)]
+        if not any(has_dimensions(fmt) for fmt in eligible):
+            # 有已知尺寸的视频流但都超过上限 → 空选择，让 yt-dlp 明确失败；
+            # 绝不让未标尺寸的兜底串绕过规格下载最高画质。
+            return []
+        return list(selector({**context, "formats": eligible}))
+
+
 class DiscoveryMixin:
     def _report_discovery(self, message: str) -> None:
         if self.discovery_callback:
@@ -568,14 +625,21 @@ class DiscoveryMixin:
             cookie_fallback_used=fallback,
             warning=COOKIE_FALLBACK_WARNING if fallback else None,
         )
-    @staticmethod
-    def _download_format_options(platform: Platform) -> dict[str, Any]:
+    def _download_format_options(self, platform: Platform) -> dict[str, Any]:
         options: dict[str, Any] = {"format": "bestvideo*+bestaudio/best"}
         if platform in DOUYIN_PLATFORMS:
+            # 抖音最终选片走 douyin_probe 的已验证候选，yt-dlp 的 format 只用于
+            # 解析；保持原串与 format_sort=["res"]，降档在最终选片处完成。
             options["format_sort"] = ["res"]
+            return options
+        cap = self.config.requested_quality.max_short_edge
+        if cap is not None:
+            # 指定档位时按短边过滤（不是 height，竖屏 height 是长边）。
+            # 可调用选择器在 _select_formats 阶段收窄候选，无候选时明确失败。
+            options["format"] = _ShortEdgeFormatSelector(cap)
         elif platform == Platform.YOUTUBE:
             # 无上限的 bestvideo*（4K/高码率 DASH）单文件可达数百 MB，批量任务
-            # 时限内根本下不完。限制到 1080p，并保留原选择器作为最终兜底。
+            # 时限内根本下不完。原画档仍限制到 1080p，并保留原选择器作为最终兜底。
             # 注意：yt-dlp 的 format_sort 只接受 "+字段" 形式，"-res" 会直接报错。
             options["format"] = (
                 "bv*[height<=1080]+ba/b[height<=1080]"

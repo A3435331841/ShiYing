@@ -24,9 +24,13 @@
   --archive-gap: 14px;
   --archive-radius: 12px;
   --shadow-archive: 0 1px 0 #101c2e08, 0 2px 10px -6px #101c2e14;
+  /* 缩略图平台角标的浮起阴影（原来散写两处，收敛为一档） */
+  --shadow-badge: 0 1px 4px #101c2e33;
 }
 html[data-theme="dark"] {
-  --archive-paper: #16233500;
+  /* 暗色「档案纸」为实心面板色，与浅色 #fbfcfe 对称；曾误写为 #16233500（alpha=00）
+     导致暗色下任务行/侧栏卡/空态卡背景全透明 */
+  --archive-paper: #162335;
   --archive-line: #26374e;
   --archive-frame: #3a4c65;
   --archive-stamp: #93a6bf;
@@ -69,7 +73,7 @@ body { background: var(--bg); }
   margin: 16px 12px 7px; font-size: 10px; font-weight: 700;
   letter-spacing: 1.4px; text-transform: uppercase; color: var(--archive-stamp);
 }
-.nav-button.selected { box-shadow: inset 2px 0 0 var(--brand), inset 0 0 0 1px #2f66f51a; }
+.nav-button.selected { box-shadow: inset 2px 0 0 var(--brand), inset 0 0 0 1px var(--brand-wash); }
 .sidebar-card {
   margin: 18px 2px 0; padding: 13px 14px 12px;
   border: 1px solid var(--archive-line); border-radius: var(--archive-radius);
@@ -122,7 +126,7 @@ body { background: var(--bg); }
   display: inline-flex; align-items: center; gap: 6px;
   margin-left: auto; padding: 3px 9px; font-size: 11.5px; font-weight: 600;
   color: var(--brand-ink); background: var(--brand-soft);
-  border: 1px solid #2f66f526; border-radius: 7px;
+  border: 1px solid var(--brand-line); border-radius: 7px;
 }
 /* 全引导态已有 Hero 标题与说明，section-head 只保留「收起引导」操作，
    避免出现两个叠在一起的大标题（与 design/主页参考.png 的单 Hero 一致）。 */
@@ -151,7 +155,7 @@ body { background: var(--bg); }
 .link-invalid-list {
   margin: 8px 0 0; padding: 8px 11px; font-size: 11.5px; line-height: 1.6;
   color: var(--danger); background: var(--danger-soft);
-  border: 1px solid #b3252c20; border-radius: 8px;
+  border: 1px solid var(--danger-line); border-radius: 8px;
   overflow-wrap: anywhere;
 }
 .link-invalid-list[hidden] { display: none !important; }
@@ -215,7 +219,7 @@ body { background: var(--bg); }
 .task-thumb-wrap.media-live .thumb-platform-icon {
   position: absolute; right: 4px; bottom: 4px; z-index: 3;
   width: 17px; height: 17px; border-radius: 4px; padding: 1px;
-  background: var(--surface); box-shadow: 0 1px 4px #101c2e33;
+  background: var(--surface); box-shadow: var(--shadow-badge);
 }
 .task-copy { gap: 4px; }
 .task-title { font-size: 14.5px; font-weight: 640; letter-spacing: -.1px; }
@@ -241,9 +245,12 @@ body { background: var(--bg); }
 .task-row .thumb-platform-icon {
   position: absolute; right: 3px; bottom: 3px; z-index: 2;
   width: 16px; height: 16px; border-radius: 4px;
-  background: var(--surface); padding: 1px; box-shadow: 0 1px 3px #101c2e26;
+  background: var(--surface); padding: 1px; box-shadow: var(--shadow-badge);
 }
 .task-row .media-placeholder .thumb-platform-icon { position: static; width: 20px; height: 20px; box-shadow: none; }
+/* 收集视图已完成行视觉降噪：进行中的任务标题保持 --ink + 640 字重作为焦点，
+   已完成行退半步（--ink-2 实测对比度暗色 8.14:1，仍满足 AA）。 */
+#tasks-section[data-view="home"] .task-row.done-row .task-title { color: var(--ink-2); font-weight: 580; }
 .operations { min-height: 34px; flex-wrap: nowrap; }
 .operations .secondary { font-size: 11.5px; }
 .task-more summary { font-size: 11.5px; padding: 4px 7px; border: 1px solid var(--archive-line); }
@@ -258,7 +265,7 @@ body { background: var(--bg); }
 }
 #tasks-section[data-view="completed"] .content-cell { flex-direction: column; align-items: stretch; gap: 0; }
 #tasks-section[data-view="completed"] .task-thumb-wrap {
-  width: 100%; height: 132px; border: 0; border-radius: 13px 13px 0 0;
+  width: 100%; height: 132px; border: 0; border-radius: var(--archive-radius) var(--archive-radius) 0 0;
   border-bottom: 1px solid var(--archive-line);
 }
 #tasks-section[data-view="completed"] .task-thumb-img { object-fit: cover; }
@@ -282,12 +289,26 @@ body { background: var(--bg); }
 }
 .empty-state .empty-illustration {
   width: 168px; height: 126px; object-fit: cover; object-position: center;
-  border-radius: 10px; border: 1px solid var(--archive-line);
+  border-radius: var(--radius-sm); border: 1px solid var(--archive-line);
   margin-bottom: 4px; background: var(--surface-3);
 }
 .empty-state .empty-icon { display: none; }
 .empty-state h3 { font-size: 15px; }
 .empty-state p { font-size: 12.5px; max-width: 380px; }
+/* 空态撑满视口：空库（empty-first）与筛选无结果（empty-filter）时卡片纵向居中、
+   页脚贴底，不再在卡片下方留出一整段空白（list-state 由 home.js 写入，五态互斥，
+   ready/loading/offline 不受影响）。clamp 上限防止超高显示器把卡片拉出空洞。 */
+#tasks-section[data-list-state="empty-first"],
+#tasks-section[data-list-state="empty-filter"] {
+  display: flex; flex-direction: column;
+  min-height: clamp(360px, calc(100vh - 170px), 720px);
+}
+#tasks-section[data-list-state="empty-first"] .empty-state,
+#tasks-section[data-list-state="empty-filter"] .empty-state {
+  flex: 1; justify-content: center;
+}
+/* 浅色调插图在暗色下的白块感降噪；仅作用于插图元素，h3/p 文字颜色不变 */
+html[data-theme="dark"] .empty-state .empty-illustration { filter: brightness(.86) saturate(.92); }
 /* 离线态：独立面板，绝不与空库同屏 */
 .offline-panel {
   display: flex; align-items: flex-start; gap: 14px;
@@ -322,9 +343,10 @@ body { background: var(--bg); }
 
 /* 状态胶囊：中文文案已承担区分职责，颜色仅作辅助；不同状态给不同形状标记，
    避免只靠颜色区分「需处理 / 暂停 / 失败」（审查 :266）。 */
-.status.success { border-color: #0f7a5226; }
-.status.warning { border-color: #94540a26; }
-.status.failed { border-color: #b3252c30; }
+/* 15% 级装饰边统一走语义 token，暗色随 --ok/--warn/--danger 切换 */
+.status.success { border-color: var(--ok-line); }
+.status.warning { border-color: var(--warn-line); }
+.status.failed { border-color: var(--danger-line); }
 .status.success::before { border-radius: 50%; }
 .status.warning::before { border-radius: 2px; transform: rotate(45deg); }
 .status.failed::before { border-radius: 1px; width: 4px; height: 9px; }
@@ -381,6 +403,22 @@ dialog { border-radius: var(--archive-radius); border-color: var(--archive-line)
   .top-actions .connection span { display: none; }
   .top-actions .connection { padding: 6px; }
   .archive-hero h2 { font-size: 22px; }
+  /* 窄屏平台行单行横滑：能力角标信息保留，用横向滚动代替折行吞掉纵向空间 */
+  .platform-row { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .platform-row::-webkit-scrollbar { display: none; }
+  .platform-chip { flex-shrink: 0; }
+  /* 筛选 chip 行（进度视图 #task-tabs / 资料库 #media-tabs）不可收缩，375px 视口
+     下四个 chip 会把整页撑出横向滚动条；改为容器内横滑。overflow 非 visible 使
+     flex 子项自动最小宽度归零，.tabs 得以收缩到容器内。 */
+  .tabs { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs button { flex-shrink: 0; }
+  /* 空态撑满的视口扣减按移动端壳层重算：顶栏 54 + 底部安全区 78 + 上边距，
+     桌面 170px 扣减会把卡片压出视口上缘 */
+  #tasks-section[data-list-state="empty-first"],
+  #tasks-section[data-list-state="empty-filter"] {
+    min-height: clamp(320px, calc(100vh - 210px), 640px);
+  }
   .mobile-tabs {
     display: grid; grid-template-columns: repeat(4, 1fr);
     position: fixed; inset: auto 0 0 0; z-index: 30;
@@ -400,6 +438,8 @@ dialog { border-radius: var(--archive-radius); border-color: var(--archive-line)
     min-width: 18px; padding: 0 5px; font-size: 9.5px; line-height: 15px;
   }
   .toast-region { bottom: 74px; }
+  /* 「更多」菜单浮层要盖过底部 Tab 栏（z-index:30），否则最后可见行的菜单项被截断不可点 */
+  .task-menu { z-index: 45; }
   /* 任务行单列，标题不再被挤成两字 */
   .task-row, .task-row.completed-row {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -428,7 +468,8 @@ dialog { border-radius: var(--archive-radius); border-color: var(--archive-line)
   .composer-actions svg { width: 14px; height: 14px; }
   .save-path strong { max-width: none; }
   .archive-hero h2 { font-size: 20px; }
-  #tasks-section[data-view="completed"] #task-list { grid-template-columns: 1fr; }
+  /* 裸 1fr 的列最小宽取内容 min-width:auto，375px 下被卡片内容撑破视口；与两列写法一致改 minmax(0,1fr) */
+  #tasks-section[data-view="completed"] #task-list { grid-template-columns: minmax(0, 1fr); }
   .workspace-title > span { display: none; }
 }
 @media (max-width: 1040px) and (min-width: 761px) {
@@ -437,8 +478,10 @@ dialog { border-radius: var(--archive-radius); border-color: var(--archive-line)
   .size-cell { display: none; }
 }
 
-/* 断点协同降级：消除 1220→1221 的 179px 台阶（size 并入元信息行） */
-@media (max-width: 1220px) {
+/* 断点协同降级：消除 1220→1221 的 179px 台阶（size 并入元信息行）。
+   下限必须卡在 761px：否则 ≤760px 时本块与 760px 移动端块同时命中，源序靠后
+   会把三列布局压回两列设计之上（operations 被挤进 108px 固定列）。 */
+@media (min-width: 761px) and (max-width: 1220px) {
   .task-row { grid-template-columns: minmax(0, 1fr) 108px auto; gap: 12px; }
   .size-cell { display: none; }
 }

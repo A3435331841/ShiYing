@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app import main
 from app.downloader import DownloaderConfig
+from app.models import DownloadQuality
 
 
 @pytest.fixture
@@ -167,5 +168,6 @@ def test_create_job_uses_one_config_snapshot(config_environment, monkeypatch, tm
             "cookie_browser": None,
             "cookie_profile": "Profile 1",
             "auto_start": True,
+            "quality": DownloadQuality.ORIGINAL,
         }
     ]

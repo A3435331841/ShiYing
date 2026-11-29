@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="app-id" content="__APP_ID__"><meta name="app-version" content="__APP_VERSION__"><meta name="app-build" content="__BUILD_ID__">
-<title>拾影 · 本地影像档案</title><link rel="icon" href="/static/brand.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/home.css"><link rel="stylesheet" href="/static/redesign.css?v=__BUILD_ID__">
+<title>拾影 · 本地影像档案</title><link rel="icon" href="/static/brand.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/home.css?v=__BUILD_ID__"><link rel="stylesheet" href="/static/redesign.css?v=__BUILD_ID__">
 <script defer src="/static/app.js?v=__BUILD_ID__"></script><script defer src="/static/task-views.js?v=__BUILD_ID__"></script><script defer src="/static/home.js?v=__BUILD_ID__"></script>
 </head><body>
 <svg class="svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -72,7 +72,7 @@
     <div class="archive-hero">
       <p class="eyebrow">Local Archive · 本机</p>
       <h2 id="hero-title">把喜欢的内容，留在本机。</h2>
-      <p>粘贴分享链接，拾影会自动识别平台、保存原始画质，并按作者与日期归档。</p>
+      <p>粘贴分享链接，拾影会自动识别平台，默认保存原始画质，也可在下载前选择规格，并按作者与日期归档。</p>
     </div>
     <div class="section-head">
       <div><h2>添加下载</h2><p>粘贴分享链接或整段文案，自动识别平台；一次最多 50 条。</p></div>
@@ -90,6 +90,14 @@
       <div id="paste-stats" class="paste-stats" role="status" hidden></div>
       <div class="composer-bar">
         <div class="save-path"><svg><use href="#i-folder"/></svg><span>保存至</span><strong id="save-path" title="下载保存目录">读取中…</strong><button class="text-button" data-open-settings type="button">更改</button></div>
+        <label class="quality-field" for="download-quality">下载规格
+          <select id="download-quality" aria-label="下载规格" title="竖屏按短边计；YouTube 原画仍受 1080p 上限；部分平台仅支持原画">
+            <option value="original" selected>原画（默认）</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+            <option value="480p">480p</option>
+          </select>
+        </label>
         <div class="composer-actions"><kbd>Ctrl ↵</kbd><button id="ai-search-button" class="secondary" type="button"><svg><use href="#i-search"/></svg><span>AI 搜索</span></button><button id="preview-button" class="secondary" type="button" disabled><span>预览选集</span></button><button id="submit-button" class="primary" type="submit" disabled><svg><use href="#i-download"/></svg><span>解析并下载</span></button></div>
       </div>
     </form>
@@ -106,10 +114,10 @@
   </section>
   <section id="tasks-section" class="tasks-section" data-view="home" data-list-state="loading" aria-labelledby="tasks-title">
     <div class="tasks-heading">
-      <div class="tasks-heading-copy"><h2 id="tasks-title">最近任务</h2><p id="task-scope">最近添加的下载，完成后的内容可在“已完成”中查找。</p></div>
+      <div class="tasks-heading-copy"><h2 id="tasks-title">最近任务</h2><p id="task-scope">最近添加的下载；完成后的内容会收进“资料库”。</p></div>
       <div class="task-tools">
         <button id="show-all" class="text-button" type="button">下载任务</button>
-        <button id="show-completed" class="text-button" type="button">查看已完成</button>
+        <button id="show-completed" class="text-button" type="button">打开资料库</button>
         <button id="new-download" class="secondary" type="button" data-add-download hidden><svg><use href="#i-download"/></svg>新建下载</button>
         <button id="manage-completed" class="secondary" type="button" aria-pressed="false" hidden>批量管理</button>
         <button id="refresh-button" class="icon-button" title="刷新列表" aria-label="刷新列表"><svg><use href="#i-refresh"/></svg></button>
@@ -122,6 +130,13 @@
       <div id="completed-controls" class="completed-controls" hidden>
         <select id="completed-platform" aria-label="筛选已完成内容的平台"><option value="all">全部平台</option><option value="douyin">抖音</option><option value="selected-douyin">抖音精选</option><option value="kuaishou">快手</option><option value="wechat">视频号</option><option value="xiaohongshu">小红书</option><option value="bilibili">B站</option><option value="youtube">YouTube</option><option value="other">其他平台</option></select>
         <select id="completed-sort" aria-label="已完成内容排序"><option value="newest">最近完成</option><option value="oldest">最早完成</option><option value="title">按标题排序</option></select>
+        <select id="library-time-field" aria-label="按创建时间或完成时间检索"><option value="created">创建时间</option><option value="finished">完成时间</option></select>
+        <input id="library-date-from" type="date" aria-label="起始日期" title="起始日期（含当天）">
+        <span class="library-date-sep" aria-hidden="true">至</span>
+        <input id="library-date-to" type="date" aria-label="结束日期" title="结束日期（含当天）">
+        <button id="library-time-apply" class="text-button" type="button">应用</button>
+        <button id="library-time-clear" class="text-button" type="button">清除</button>
+        <span id="library-time-error" class="library-time-error" role="status"></span>
       </div>
     </div>
     <div id="completed-batch" class="completed-batch" hidden>
@@ -135,8 +150,13 @@
     </div>
     <div class="loading-skeleton" aria-hidden="true"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>
     <div id="task-list" aria-live="polite" aria-relevant="additions"></div>
-    <div id="library-more" class="library-more" hidden><button id="load-more" class="secondary" type="button" hidden>加载更多</button><span id="library-more-status" role="status"></span></div>
-    <div id="library-sentinel" aria-hidden="true" hidden></div>
+    <div id="library-pager" class="library-pager" hidden>
+      <button id="library-page-prev" class="secondary" type="button" disabled>上一页</button>
+      <span id="library-page-label" role="status">第 0/0 页</span>
+      <button id="library-page-next" class="secondary" type="button" disabled>下一页</button>
+      <span class="library-page-jump"><label for="library-page-input">跳至</label> <input id="library-page-input" type="number" min="1" max="1" value="1" aria-label="跳至页码"> 页 <button id="library-page-go" class="text-button" type="button">前往</button></span>
+      <span id="library-page-status" role="status"></span>
+    </div>
     <div id="empty-state" class="empty-state"><img id="empty-illustration" class="empty-illustration" src="/static/media/empty-first.webp" alt=""><div class="empty-icon"><svg><use href="#i-download"/></svg></div><h3>从一条喜欢的链接开始</h3><p>粘贴上方分享链接，下载任务会出现在这里。</p><button id="empty-action" class="text-button">添加第一个下载</button></div>
     <footer class="task-footer"><span id="task-summary">正在读取任务…</span><span id="task-footer-note">文件保存在本机</span></footer>
   </section>
@@ -197,7 +217,7 @@
   <p id="settings-message" class="form-message" role="status"></p>
   <div class="dialog-footer"><button class="secondary" type="button" data-close-dialog>取消</button><button id="save-settings" class="primary" type="submit">保存设置</button></div>
 </form></dialog>
-<dialog id="help-dialog" aria-labelledby="help-title"><div class="dialog-heading"><h2 id="help-title">开始使用拾影</h2><button class="icon-button" data-close-dialog aria-label="关闭帮助"><svg><use href="#i-close"/></svg></button></div><ol class="help-steps"><li><strong>复制分享链接</strong><p>支持抖音、抖音精选、快手、视频号、小红书、B站和 YouTube。可粘贴完整分享文案。</p></li><li><strong>解析并下载</strong><p>优先选择当前会话可获取的清晰度。任务列表实时显示进度，按平台、作者归档，图文作品单独收纳。</p></li><li><strong>遇到登录提示</strong><p>在设置中开启 Chrome 登录态；登录后完全退出 Chrome，再新建任务。视频号需单独配置元宝登录态，部分加密作品仍可能下载失败。</p></li></ol><p class="help-note">当前版本专注下载，暂不包含字幕与转写。仅下载你有权保存的内容。</p><div class="dialog-footer"><span>拾影 v__APP_VERSION__ · GPL-3.0</span><button class="primary" data-close-dialog>知道了</button></div></dialog>
+<dialog id="help-dialog" aria-labelledby="help-title"><div class="dialog-heading"><h2 id="help-title">开始使用拾影</h2><button class="icon-button" data-close-dialog aria-label="关闭帮助"><svg><use href="#i-close"/></svg></button></div><ol class="help-steps"><li><strong>复制分享链接</strong><p>支持抖音、抖音精选、快手、视频号、小红书、B站和 YouTube。可粘贴完整分享文案。</p></li><li><strong>解析并下载</strong><p>可在输入框下方选择下载规格（原画 / 1080p / 720p / 480p），竖屏视频按短边计算；YouTube 原画仍受 1080p 上限，小红书、快手、视频号与图片/图文仅支持原画。所选档位没有符合短边的候选时，抖音系与 B站 / YouTube 都会失败提示，不静默下载更高画质。任务列表实时显示进度，按平台、作者归档，图文作品单独收纳。</p></li><li><strong>遇到登录提示</strong><p>在设置中开启 Chrome 登录态；登录后完全退出 Chrome，再新建任务。视频号需单独配置元宝登录态，部分加密作品仍可能下载失败。</p></li></ol><p class="help-note">资料库按「第 x/xx 页」翻页，可按创建时间或完成时间检索（起止日期含当天）；页数为索引估算值，视频号记录不参与分页。当前版本专注下载，暂不包含字幕与转写。仅下载你有权保存的内容。</p><div class="dialog-footer"><span>拾影 v__APP_VERSION__ · GPL-3.0</span><button class="primary" data-close-dialog>知道了</button></div></dialog>
 <dialog id="details-dialog" aria-labelledby="details-title"><div class="dialog-heading"><h2 id="details-title">任务详情</h2><button class="icon-button" type="button" data-close-dialog aria-label="关闭详情"><svg><use href="#i-close"/></svg></button></div><div id="details-content"></div><div id="details-actions" class="dialog-footer"><button class="secondary" type="button" data-close-dialog>关闭</button></div></dialog>
 <dialog id="preview-dialog" aria-labelledby="preview-title"><div class="dialog-heading"><h2 id="preview-title">作品解析预览</h2><button class="icon-button" type="button" data-close-dialog aria-label="关闭"><svg><use href="#i-close"/></svg></button></div><div class="preview-header"><p id="preview-meta" class="field-help"></p><div class="preview-actions"><button type="button" class="text-button" id="preview-select-all">全选</button><span class="divider"></span><button type="button" class="text-button" id="preview-unselect-all">全不选</button></div></div><div id="preview-items" class="preview-list"></div><p id="preview-message" class="form-message" role="status"></p><div class="dialog-footer"><button class="secondary" type="button" data-close-dialog>取消</button><button class="primary" id="confirm-download-selected" type="button">下载选中项 (<span id="selected-count">0</span>)</button></div></dialog>
 <dialog id="search-dialog" aria-labelledby="search-title">
@@ -229,7 +249,7 @@
     <div class="dialog-footer"><button class="secondary" type="button" data-close-dialog>关闭</button><button class="primary" id="search-download-selected" type="button" disabled>下载选中项 (<span id="search-selected-count">0</span>)</button></div>
   </div>
 </dialog>
-<dialog id="duplicate-dialog" aria-labelledby="duplicate-title"><div class="dialog-heading"><div><h2 id="duplicate-title">已存在相同任务</h2><p>相同的链接已经有下载记录，避免重复下载可以节省时间。</p></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭"><svg><use href="#i-close"/></svg></button></div><div id="duplicate-list" class="duplicate-list"></div><p id="duplicate-message" class="form-message" role="status"></p><p class="duplicate-hint">说明：若选择「仍然下载」，本地已有的同名原文件会被保留；若新下载内容或规格不同，将自动另存为带有 (2) 等后缀的新文件（若本地已有完整同规格文件，系统将智能复用以节省流量）。</p><div class="dialog-footer"><button id="duplicate-skip" class="secondary" type="button">跳过这些链接</button><button id="duplicate-force" class="primary" type="button">仍然下载</button></div></dialog>
+<dialog id="duplicate-dialog" aria-labelledby="duplicate-title"><div class="dialog-heading"><div><h2 id="duplicate-title">已存在相同任务</h2><p>相同的链接已经有下载记录，避免重复下载可以节省时间。</p></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭"><svg><use href="#i-close"/></svg></button></div><div id="duplicate-list" class="duplicate-list"></div><p id="duplicate-message" class="form-message" role="status"></p><p class="duplicate-hint">说明：若选择「仍然下载」，本地已有的同名原文件会被保留；若新下载内容或所选画质规格不同（内容不同即不会复用），将自动另存为带有 (2) 等后缀的新文件；仅当文件内容完全一致时才智能复用。</p><div class="dialog-footer"><button id="duplicate-skip" class="secondary" type="button">跳过这些链接</button><button id="duplicate-force" class="primary" type="button">仍然下载</button></div></dialog>
 <dialog id="remove-dialog" aria-labelledby="remove-title"><div class="dialog-heading"><h2 id="remove-title">移除任务记录</h2><button class="icon-button" type="button" data-close-dialog aria-label="关闭"><svg><use href="#i-close"/></svg></button></div><p id="remove-description"></p><p id="remove-message" class="form-message" role="status"></p><div class="dialog-footer"><button class="secondary" type="button" data-close-dialog>取消</button><button class="primary" id="confirm-remove" type="button">移除记录</button></div></dialog>
 <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
 </body></html>

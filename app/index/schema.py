@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+# v2 增加 finished_at 列（完成时间检索），v3 增加 quality 列（资料库详情展示
+# 请求规格）；版本不符会 DROP 派生表并重建。
+SCHEMA_VERSION = 3
 
 _OBJECTS = (
     """
@@ -26,6 +28,8 @@ _OBJECTS = (
         author TEXT NOT NULL DEFAULT '',
         source_url TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL DEFAULT '',
+        quality TEXT NOT NULL DEFAULT 'original',
         output_dir TEXT NOT NULL DEFAULT '',
         total_items INTEGER NOT NULL DEFAULT 0,
         completed_items INTEGER NOT NULL DEFAULT 0,

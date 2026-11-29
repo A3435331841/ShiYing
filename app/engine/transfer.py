@@ -97,6 +97,7 @@ from ..xiaohongshu import is_trusted_xiaohongshu_asset_url
 from ..xiaohongshu import parse_note as parse_xhs_note
 
 from .common import *  # noqa: F401,F403
+from .discovery import _ShortEdgeFormatSelector
 
 
 class _PairedAssetConflictError(MediaDownloadError):
@@ -558,6 +559,11 @@ class TransferMixin:
             if expected_douyin_id:
                 options["match_filter"] = match_filter
             with YoutubeDL(options) as ydl:
+                # 可调用 format 选择器需要在 YoutubeDL 构造完成后绑定实例，
+                # 才能在格式选择阶段用 build_format_selector 复现内建择优逻辑。
+                selector = options.get("format")
+                if isinstance(selector, _ShortEdgeFormatSelector):
+                    selector.bind(ydl)
                 ydl.add_post_processor(
                     _SafeFilenamePostProcessor(
                         ydl,
@@ -611,8 +617,25 @@ class TransferMixin:
                             "lower-quality fallback was downloaded. Probe details: "
                             f"{probe_failure}."
                         )
-                    selected = self._highest_verified_douyin_format(raw_result)
+                    requested_quality = self.config.requested_quality
+                    quality_cap = getattr(requested_quality, "max_short_edge", None)
+                    selected = self._highest_verified_douyin_format(
+                        raw_result, max_short_edge=quality_cap
+                    )
                     if not selected:
+                        if quality_cap is not None:
+                            # 用户所选档位没有已验证候选时保持 fail-closed：
+                            # 不下载更高档、不回退到未验证的默认源。
+                            quality_name = getattr(
+                                requested_quality, "value", requested_quality
+                            )
+                            raise DownloadError(
+                                "Douyin media was discovered, but none of its "
+                                f"verified formats fits the requested {quality_name} "
+                                f"(short edge <= {quality_cap}). No unverified or "
+                                "higher-quality fallback was downloaded; please "
+                                "retry with a different quality."
+                            )
                         raise DownloadError(
                             "Douyin quality probes returned no verified downloadable "
                             "format"

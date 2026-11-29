@@ -28,6 +28,7 @@ ISSUE_SOLUTION_MARKERS = {
     "security_blocked": "不要手动放行未知地址",
     "local_configuration": "brew install ffmpeg",
     "signing_queue_timeout": "分批提交",
+    "quality_unavailable": "改选其他画质",
     "unknown": "版本号和 build ID",
 }
 
@@ -242,6 +243,93 @@ def test_duration_mismatch_shows_measured_values_and_retry_advice(tmp_path, pref
     assert "作品声明时长 12.000 秒，完整媒体实测 1.000 秒" in completed.stdout
     assert "允许差值 0.500 秒" in completed.stdout
     assert "重试" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("quality", "label"),
+    [("1080p", "1080p"), ("720p", "720p"), ("original", "原画")],
+)
+def test_selected_quality_without_verified_douyin_candidate_is_localized(
+    tmp_path: Path, quality: str, label: str
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    source = (PROJECT_ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    source = source.replace(
+        "  initialize();\n})();\n",
+        "  window.__localizeRuntimeMessage = localizeRuntimeMessage;\n})();\n",
+    )
+    cap = {"original": 0, "1080p": 1080, "720p": 720}[quality]
+    message = (
+        "Douyin media was discovered, but none of its verified formats fits "
+        f"the requested {quality} (short edge <= {cap}). No unverified or "
+        "higher-quality fallback was downloaded; please retry with a "
+        "different quality."
+    )
+    completed = _run_node_script(
+        node,
+        "globalThis.window = {};\n"
+        "globalThis.document = {querySelector: () => null};\n"
+        + source
+        + f"\nprocess.stdout.write(window.__localizeRuntimeMessage({json.dumps(message)}));\n",
+        tmp_path,
+        f"quality-localization-{quality}.js",
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "none of its verified formats" not in completed.stdout
+    assert f"已发现该抖音作品，但没有符合所选画质（{label}" in completed.stdout
+    if cap:
+        assert f"短边不超过 {cap} 像素" in completed.stdout
+    assert "不需要打开 Chrome 验证" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("platform", "message"),
+    [
+        (
+            "bilibili",
+            "ERROR: [Bilibili] BV1xx411c7mD: Requested format is not available",
+        ),
+        (
+            "youtube",
+            "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available. "
+            "Please report this issue on GitHub.",
+        ),
+    ],
+)
+def test_ytdlp_requested_format_error_is_localized_as_quality_issue(
+    tmp_path: Path, platform: str, message: str
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    source = (PROJECT_ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    tail = "  initialize();\n})();\n"
+    assert tail in source
+    source = source.replace(
+        tail,
+        "  window.__localizeRuntimeMessage = localizeRuntimeMessage;\n"
+        "  window.__inferRuntimeIssueCode = inferRuntimeIssueCode;\n})();\n",
+    )
+    completed = _run_node_script(
+        node,
+        "globalThis.window = {};\n"
+        "globalThis.document = {querySelector: () => null};\n"
+        + source
+        + f"\nconst m = {json.dumps(message)};\n"
+        + "process.stdout.write(window.__localizeRuntimeMessage(m) + '\\n---\\n'"
+        " + window.__inferRuntimeIssueCode({issue_message: m}));\n",
+        tmp_path,
+        f"requested-format-localization-{platform}.js",
+    )
+    assert completed.returncode == 0, completed.stderr
+    localized, _, code = completed.stdout.partition("\n---\n")
+    assert "所选画质档位没有符合短边的可用格式" in localized
+    assert "Requested format is not available" not in localized
+    assert "report this issue" not in localized.lower()
+    assert "改选其他画质" in localized
+    assert code.strip() == "quality_unavailable"
 
 
 def test_douyin_redirect_messages_execute_with_safe_legacy_and_reason_parsing(

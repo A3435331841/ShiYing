@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -86,5 +87,34 @@ def test_index_html_has_redesigned_controls():
     assert 'id="completed-batch"' in html
     assert 'id="manage-completed"' in html
     assert 'task-views.js' in html
+    # 资料库页码导航与时间检索控件
+    for control in (
+        'library-pager', 'library-page-prev', 'library-page-next',
+        'library-page-label', 'library-page-input', 'library-page-go',
+        'library-page-status', 'library-time-field', 'library-date-from',
+        'library-date-to', 'library-time-apply', 'library-time-clear',
+        'library-time-error',
+    ):
+        assert f'id="{control}"' in html
+    assert 'id="library-more"' not in html
+    assert 'id="library-sentinel"' not in html
+    assert 'id="load-more"' not in html
     # Ensure legacy button clear-completed is replaced by batch management
     assert 'id="clear-completed"' not in html
+
+
+def test_library_jump_control_has_valid_label_content_model():
+    """跳页 label 只能标注 input，不可把「前往」按钮包含进可访问名。"""
+    html = (ROOT / "app/static/index.html").read_text("utf-8")
+    jump = re.search(r'<span class="library-page-jump">(.*?)</span>', html, re.S)
+    assert jump, "library-page-jump 容器应为 span 而非 label"
+    markup = jump.group(1)
+    label = re.search(r"<label\b([^>]*)>(.*?)</label>", markup, re.S)
+    assert label
+    assert 'for="library-page-input"' in label.group(1)
+    # 有 for 时 label 内不应再含任何 labelable 后代（input/button）。
+    assert "<input" not in label.group(2)
+    assert "<button" not in label.group(2)
+    assert 'id="library-page-input"' in markup
+    assert 'id="library-page-go"' in markup
+    assert 'aria-label="跳至页码"' in markup

@@ -24,8 +24,8 @@ def test_batch_links_route_independently_and_stop_on_uncertain_response(tmp_path
 const vm = require('vm');
 const assert = require('assert');
 const source = SOURCE;
-const input = {value: ''}, message = {textContent: ''}, button = {textContent: ''};
-const nodes = {'#share-input': input, '#form-message': message, '#submit-button span': button};
+const input = {value: ''}, message = {textContent: ''}, button = {textContent: ''}, quality = {value: '720p'};
+const nodes = {'#share-input': input, '#form-message': message, '#submit-button span': button, '#download-quality': quality};
 const window = {};
 vm.runInNewContext(source, {window, document: {querySelector: selector => nodes[selector]}, URL, console});
 const test = window.batchTest;
@@ -33,6 +33,7 @@ test.state.ready = true;
 test.setHooks();
 const calls = [];
 test.setApi(async (path, method, body) => {
+  assert.strictEqual(body.quality, '720p');
   calls.push([path, body.url]);
   if (body.url.includes('invalid.example')) {
     const error = new Error('不支持的链接'); error.httpStatus = 422; throw error;

@@ -37,7 +37,7 @@
 
 | 任务 | 状态 |
 |---|---|
-| 4.1 资料库前端改走索引分页 | **已完成**：资料库改走 `GET /api/jobs?view=library`（`limit=50`、`cursor`/`next_cursor`、`index_status`），筛选与搜索下推后端，支持按游标“加载更多”与滚动加载；微信记录单独补齐 |
+| 4.1 资料库前端改走索引分页 | **已完成**：资料库走 `GET /api/jobs?view=library`（`limit=50`、`page`/`page_count`/`has_prev`/`has_next`、`index_status`），筛选、时间检索（`created_*`/`finished_*`）与搜索下推后端，支持“第 x/xx 页”上一页/下一页与跳页；游标 `next_cursor` 保留兼容旧调用；微信记录仅在第 1 页单独补齐 |
 | 4.2 平台状态标识派生渲染 | **已完成**：前端拉取 `/api/platforms`，按 supported/experimental/unavailable 与 evidence_missing 派生平台标签、角标与提示；静态 chip 仅作无网络兜底 |
 | 4.4 依赖缺失禁用入口 | **未完成** |
 | 4.5 粘贴统计 UI 展示 | **已完成**：提交后在 `#paste-stats` 展示后端返回的 `ignored_text_count` / `unrecognized_samples` / `duplicates`，并把原文案行随请求下推以产生真实统计 |
@@ -61,7 +61,7 @@
 
 | 检查 | 当前结果 |
 |---|---|
-| `.venv/Scripts/python.exe -m pytest tests -q --tb=line --disable-warnings -p no:cacheprovider` | **2245 通过 / 25 跳过 / 0 失败**，共 2270 项 |
+| `.venv/Scripts/python.exe -m pytest tests -q --tb=line --disable-warnings -p no:cacheprovider` | **2286 通过 / 25 跳过 / 0 失败 / 1 warning**，共 2311 项 |
 | 七平台 Provider SPI | 抖音、抖音精选、小红书、快手、B站、YouTube、视频号均已建立 Provider 子包并由 `registry.py` 统一注册；预览与正式任务发现走同一 SPI 委托链路 |
 | 并发传输 | 修复不同任务共用 `.part` / 断点 JSON 的风险；临时路径按任务与作品隔离，内核锁移至运行态目录，下载目录不再残留 `.lock` |
 | 断点持久化 | 修复检查点可能先于媒体字节落盘的问题；媒体先 `flush + fsync`，断点 JSON 再 `fsync` 并原子替换 |

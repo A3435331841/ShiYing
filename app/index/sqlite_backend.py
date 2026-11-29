@@ -28,6 +28,8 @@ _COLUMNS = (
     "author",
     "source_url",
     "created_at",
+    "finished_at",
+    "quality",
     "output_dir",
     "total_items",
     "completed_items",
@@ -63,6 +65,8 @@ def _values(entry: IndexedJob) -> tuple[object, ...]:
         entry.author,
         entry.source_url,
         entry.created_at,
+        entry.finished_at,
+        entry.quality or "original",
         entry.output_dir,
         entry.total_items,
         entry.completed_items,
@@ -88,6 +92,8 @@ def _row_to_entry(row: sqlite3.Row) -> IndexedJob:
         author=row["author"],
         source_url=row["source_url"],
         created_at=row["created_at"],
+        finished_at=row["finished_at"] or "",
+        quality=row["quality"] or "original",
         output_dir=row["output_dir"],
         total_items=int(row["total_items"] or 0),
         completed_items=int(row["completed_items"] or 0),
@@ -197,19 +203,41 @@ class SQLiteIndexBackend:
         cursor: str | None = None,
         limit: int = 50,
         exists_only: bool = False,
+        page: int = 1,
+        created_from: str | None = None,
+        created_to: str | None = None,
+        finished_from: str | None = None,
+        finished_to: str | None = None,
     ) -> tuple[list[IndexedJob], str | None, int]:
         if sort not in SUPPORTED_SORTS:
             raise ValueError(f"unsupported sort: {sort}")
+        bounds = (created_from, created_to, finished_from, finished_to)
         with self._lock:
             keyword = q.strip()
             if not keyword or _has_cjk(keyword):
-                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only)
+                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only, page, bounds)
             try:
-                result = self._query_fts(keyword, platform, media_type, sort, cursor, limit, exists_only)
+                result = self._query_fts(keyword, platform, media_type, sort, cursor, limit, exists_only, page, bounds)
             except sqlite3.OperationalError:
-                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only)
+                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only, page, bounds)
+            if result[2] == 0 and any(bounds):
+                # 时间边界可能把 FTS 的精确 token 命中全部过滤掉。此时改走
+                # LIKE（子串语义）会让同一关键词随「有无时间筛选」切换匹配
+                # 口径，返回 FTS 本应排除的子串命中，并改变 total/page_count。
+                # 只有该关键词在完全无时间边界时也确实没有 FTS 命中（分词器
+                # 不匹配的部分词）才回退 LIKE——那种情况下有无边界都会回退，
+                # 语义仍一致。
+                try:
+                    unbounded = self._query_fts(
+                        keyword, platform, media_type, sort, cursor, limit,
+                        exists_only, page, (None, None, None, None),
+                    )
+                except sqlite3.OperationalError:
+                    return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only, page, bounds)
+                if unbounded[2] > 0:
+                    return result
             if result[2] == 0:
-                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only)
+                return self._query_like(keyword, platform, media_type, sort, cursor, limit, exists_only, page, bounds)
             return result
 
     def _query_fts(
@@ -221,14 +249,16 @@ class SQLiteIndexBackend:
         cursor: str | None,
         limit: int,
         exists_only: bool,
+        page: int,
+        bounds: tuple[str | None, str | None, str | None, str | None],
     ) -> tuple[list[IndexedJob], str | None, int]:
         where = [
             "j.status IN (?, ?)",
             "j.rowid IN (SELECT rowid FROM jobs_fts WHERE jobs_fts MATCH ?)",
         ]
         params: list[object] = [*LIBRARY_STATUSES, q]
-        where, params = self._base_filters(where, params, platform, media_type, exists_only)
-        return self._execute_page(where, params, sort, cursor, limit)
+        where, params = self._base_filters(where, params, platform, media_type, exists_only, bounds)
+        return self._execute_page(where, params, sort, cursor, limit, page)
 
     def _query_like(
         self,
@@ -239,6 +269,8 @@ class SQLiteIndexBackend:
         cursor: str | None,
         limit: int,
         exists_only: bool,
+        page: int,
+        bounds: tuple[str | None, str | None, str | None, str | None],
     ) -> tuple[list[IndexedJob], str | None, int]:
         where = ["j.status IN (?, ?)"]
         params: list[object] = list(LIBRARY_STATUSES)
@@ -257,8 +289,8 @@ class SQLiteIndexBackend:
                 terms.append(f"j.platform IN ({','.join('?' for _ in platform_keys)})")
                 params.extend(platform_keys)
             where.append("(" + " OR ".join(terms) + ")")
-        where, params = self._base_filters(where, params, platform, media_type, exists_only)
-        return self._execute_page(where, params, sort, cursor, limit)
+        where, params = self._base_filters(where, params, platform, media_type, exists_only, bounds)
+        return self._execute_page(where, params, sort, cursor, limit, page)
 
     def _base_filters(
         self,
@@ -267,6 +299,7 @@ class SQLiteIndexBackend:
         platform: str | None,
         media_type: str | None,
         exists_only: bool,
+        bounds: tuple[str | None, str | None, str | None, str | None] = (None, None, None, None),
     ) -> tuple[list[str], list[object]]:
         if platform:
             where.append("j.platform = ?")
@@ -276,6 +309,23 @@ class SQLiteIndexBackend:
             params.append(media_type)
         if exists_only:
             where.append("shiying_has_existing_file(j.file_paths) = 1")
+        created_from, created_to, finished_from, finished_to = bounds
+        if created_from:
+            where.append("j.created_at >= ?")
+            params.append(created_from)
+        if created_to:
+            where.append("j.created_at < ?")
+            params.append(created_to)
+        if finished_from:
+            # 空 finished_at 自然被 >= 排除（'' 小于任何正常时间串），
+            # 仍显式加守卫，与内存回退路径的 `entry.finished_at and` 同口径。
+            where.append("j.finished_at <> '' AND j.finished_at >= ?")
+            params.append(finished_from)
+        if finished_to:
+            # 只给结束边界时，'' < 任何正常时间串会误纳入无完成时间的旧任务。
+            # 必须显式排除空串，否则索引路径与 fallback 路径结果/总数不一致。
+            where.append("j.finished_at <> '' AND j.finished_at < ?")
+            params.append(finished_to)
         return where, params
 
     def _execute_page(
@@ -285,6 +335,7 @@ class SQLiteIndexBackend:
         sort: str,
         cursor: str | None,
         limit: int,
+        page: int = 1,
     ) -> tuple[list[IndexedJob], str | None, int]:
         count_sql = f"SELECT COUNT(*) FROM jobs_index j WHERE {' AND '.join(where)}"
         total = int(self._conn.execute(count_sql, params).fetchone()[0])
@@ -292,6 +343,8 @@ class SQLiteIndexBackend:
         page_where = list(where)
         page_params = list(params)
         if cursor:
+            if page > 1:
+                raise ValueError("cursor and page are mutually exclusive")
             decoded = decode_cursor(cursor)
             if decoded is None:
                 return [], None, total
@@ -306,20 +359,21 @@ class SQLiteIndexBackend:
                 )
             page_params.extend([created_at, created_at, job_id])
 
+        offset = max(0, page - 1) * max(0, limit)
         direction = "ASC" if sort == SORT_CREATED_ASC else "DESC"
         sql = (
             f"SELECT j.* FROM jobs_index j WHERE {' AND '.join(page_where)} "
-            f"ORDER BY j.created_at {direction}, j.job_id {direction} LIMIT ?"
+            f"ORDER BY j.created_at {direction}, j.job_id {direction} LIMIT ? OFFSET ?"
         )
-        rows = self._conn.execute(sql, [*page_params, limit + 1]).fetchall()
+        rows = self._conn.execute(sql, [*page_params, limit + 1, offset]).fetchall()
         has_more = len(rows) > limit
-        page = [_row_to_entry(row) for row in rows[:limit]]
+        result = [_row_to_entry(row) for row in rows[:limit]]
         next_cursor = (
-            encode_cursor(page[-1].created_at, page[-1].job_id)
-            if has_more and page
+            encode_cursor(result[-1].created_at, result[-1].job_id)
+            if has_more and result
             else None
         )
-        return page, next_cursor, total
+        return result, next_cursor, total
 
     def rebuild(self, entries: Sequence[IndexedJob]) -> int:
         with self._lock:

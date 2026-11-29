@@ -7,15 +7,19 @@
     needsAction: job => ['partial', 'failed', 'needs_auth', 'interrupted', 'cancelled'].includes(job.status)
   });
   const state = { jobs: new Map(), deleted: new Set(), pendingRemoval: [], pendingSubmit: null, config: null, filter: 'all', view: 'home', ready: false, everLoaded: false, versionBlocked: false, refreshSettled: false, busy: false, refreshing: false, detailId: null, eventSource: null, sseUp: false, recovery: null, query: '', queries: {home: '', tasks: '', completed: ''}, mediaFilter: 'all', platformFilter: 'all', sortOrder: 'newest', manageCompleted: false, selectedCompleted: new Set(), visibleCompleted: [], emptyAction: 'add', composerCollapsed: undefined, cacheCheckedAt: 0, searchHits: [], searchBusy: false, searchRequestId: null,
-    // 资料库分页状态：GET /api/jobs?view=library 返回 {items,next_cursor,total_estimate,index_status}。
+    // 资料库分页状态：GET /api/jobs?view=library 返回 {items,next_cursor,total_estimate,index_status,page,page_count,has_prev,has_next}。
     // order/wechatKeys 存 state.jobs 的键，真正的数据仍在 state.jobs 中，详情/移除逻辑无需改动。
-    library: { order: [], wechatKeys: [], nextCursor: null, loading: false, exhausted: false, indexStatus: 'ready', total: 0, requestId: 0 },
+    // nextCursor/exhausted 保留以兼容旧调用，但翻页改走 page（后端 offset）。
+    library: { order: [], wechatKeys: [], nextCursor: null, loading: false, exhausted: false, indexStatus: 'ready', total: 0, requestId: 0,
+      page: 1, pageCount: 1, hasPrev: false, hasNext: false, timeField: 'created', dateFrom: '', dateTo: '', signature: '', abort: null },
     // GET /api/platforms 的三态能力登记（app/capabilities.py:PlatformCapability），
     // 是平台标签与状态标识的权威来源；未加载时保留下面的静态兜底文案。
     platformCapabilities: [] };
   const REQUEST_TIMEOUT_MS = 20000;
-  // 资料库改走后端游标分页：limit 上限 100（app/main.py:_library_page），每页取 50。
+  // 资料库改走后端页码分页：limit 上限 100（app/main.py:_library_page），每页取 50。
   const LIBRARY_PAGE_SIZE = 50;
+  // 时间检索字段：created/finished 对应后端 created_from/to 与 finished_from/to。
+  const LIBRARY_TIME_FIELDS = new Set(['created', 'finished']);
   // 前端排序值 -> 后端 sort（后端只支持 created_desc / created_asc；title 由前端对已载入页排序）。
   const LIBRARY_BACKEND_SORTS = {newest: 'created_desc', oldest: 'created_asc'};
   // 后端 media_type 白名单（app/main.py:_LIBRARY_MEDIA_TYPES）；audio/other 留给前端筛选。
@@ -38,6 +42,21 @@
   let searchStatus = null;
   const platforms = { douyin: '抖音', 'selected-douyin': '抖音精选', kuaishou: '快手', xiaohongshu: '小红书', bilibili: 'B站', wechat: '视频号', youtube: 'YouTube' };
   const canonicalPlatform = value => value === 'xhs' ? 'xiaohongshu' : value === 'bili' ? 'bilibili' : value;
+  // 下载规格与后端 DownloadQuality 的枚举值逐字对应；缺省/未知一律按原画处理，
+  // 老客户端与假 DOM 测试里没有 #download-quality 节点时也不会抛错。
+  const QUALITY_VALUES = new Set(['original', '1080p', '720p', '480p']);
+  const qualityLabels = {original: '原画', '1080p': '1080p', '720p': '720p', '480p': '480p'};
+  const qualityShortEdges = {original: 0, '1080p': 1080, '720p': 720, '480p': 480};
+  // 只有抖音系的视频与 yt-dlp 平台（B站/YouTube）真正按请求规格选型；小红书、
+  // 快手、视频号走独立通道且按原画保存。抖音图集 / 图文 / Live Photo 同样固定
+  // 按最高分辨率原画保存，档位只作用于抖音视频的已验证选流，不能对这些条目
+  // 显示「分辨率高于请求规格」。
+  const QUALITY_SUPPORTED_PLATFORMS = new Set(['douyin', 'selected-douyin', 'bilibili', 'youtube']);
+  const qualityLabel = value => qualityLabels[value] || '原画';
+  function selectedQuality() {
+    const value = $('#download-quality')?.value || 'original';
+    return QUALITY_VALUES.has(value) ? value : 'original';
+  }
   const labels = { queued: '排队中', discovering: '解析中', capturing: '等待微信播放', downloading: '下载中', postprocessing: '正在合并', completed: '已完成', partial: '部分完成', failed: '下载失败', needs_auth: '需要登录', cancelled: '已取消', cancelling: '正在取消', interrupted: '已中断', paused: '已暂停' };
   const active = job => taskViews.isActive(job);
   const failed = job => taskViews.needsAction(job);
@@ -141,10 +160,32 @@
   }
   async function api(path, method = 'GET', body, options = {}) {
     const timeoutMs = options.timeoutMs || REQUEST_TIMEOUT_MS;
+    const external = options.signal;
+    // 翻页/筛选变更会主动取消在途请求；把它与超时信号合并，且主动取消单独打标，
+    // 避免 refresh() 的 catch 把「用户翻页」误判成断网并弹离线面板。
+    let signal;
+    if (external && typeof AbortSignal !== 'undefined') {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      if (typeof AbortSignal.any === 'function') {
+        signal = AbortSignal.any([timeoutSignal, external]);
+      } else {
+        const controller = new AbortController();
+        timeoutSignal.addEventListener('abort', () => controller.abort(timeoutSignal.reason), { once: true });
+        external.addEventListener('abort', () => controller.abort(external.reason), { once: true });
+        signal = controller.signal;
+      }
+    } else {
+      signal = AbortSignal.timeout(timeoutMs);
+    }
     let response;
     try {
-      response = await fetch(path, { method, headers: body === undefined ? {} : { 'Content-Type':'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+      response = await fetch(path, { method, headers: body === undefined ? {} : { 'Content-Type':'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal });
     } catch (error) {
+      if (external?.aborted) {
+        const failure = new Error('请求已取消');
+        failure.aborted = true;
+        throw failure;
+      }
       if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         const failure = new Error(`请求超过 ${Math.round(timeoutMs / 1000)} 秒没有响应，后台可能仍在处理。请刷新任务列表确认后再操作。`);
         failure.timeout = true;
@@ -169,14 +210,17 @@
   // 会话内确认一次即可，避免批量下载时反复弹窗。
   let experimentalConfirmed = false;
   async function createJobWithConfirm(body) {
-    const payload = experimentalConfirmed ? { ...body, confirmed_experimental: true } : body;
+    // 四个建任务入口（AI 搜索/批量/重建/预览选集）统一在此注入规格，
+    // 避免某条路径漏传后静默回落到原画。
+    const withQuality = { ...body, quality: selectedQuality() };
+    const payload = experimentalConfirmed ? { ...withQuality, confirmed_experimental: true } : withQuality;
     try {
       return await api('/api/jobs', 'POST', payload);
     } catch (error) {
       if (error?.code !== 'experimental_confirmation_required' || experimentalConfirmed) throw error;
       if (!window.confirm(`${error.message || '该平台为实验通道'}\n\n仍要创建下载任务吗？`)) throw error;
       experimentalConfirmed = true;
-      return api('/api/jobs', 'POST', { ...body, confirmed_experimental: true });
+      return api('/api/jobs', 'POST', { ...withQuality, confirmed_experimental: true });
     }
   }
   function connection(ready, message) {
@@ -333,7 +377,7 @@
     const firstIssue = formatTaskError(issue);
     const coverUrl = `/api/jobs/${encodeURIComponent(job.id)}/cover`;
     const hasCover = !job.wechat && !failedCovers.has(job.id), isLoaded = loadedCovers.has(job.id);
-    const imgTag = hasCover ? `<img class="task-thumb-img${isLoaded ? ' loaded' : ''}" src="${coverUrl}" alt="" loading="lazy" data-cover-job="${escape(job.id)}" data-cover-status="${escape(job.status)}" onload="window._onCoverLoad&&window._onCoverLoad(this)" onerror="window._onCoverError&&window._onCoverError(this)">` : '';
+    const imgTag = hasCover ? `<img class="task-thumb-img${isLoaded ? ' loaded' : ''}" src="${coverUrl}" alt="" loading="lazy" decoding="async" data-cover-job="${escape(job.id)}" data-cover-status="${escape(job.status)}" onload="window._onCoverLoad&&window._onCoverLoad(this)" onerror="window._onCoverError&&window._onCoverError(this)">` : '';
     const missing = availability === 'missing' ? '文件已移动或删除' : availability === 'partial' ? '部分文件已移动或删除' : '';
     // 影像档案身份：无真实封面时按内容形态使用对应的缺省封面，而不是让所有
     // 任务都套同一个 film 占位符。mediaType 来自 task-views.js 的稳定分类，
@@ -341,7 +385,7 @@
     const mediaKind = taskViews.mediaType(job);
     const isLive = (job.items || []).some(item => item.metadata?.live_photo || item.media_type === 'live');
     const fallbackClass = isLive ? 'media-live' : mediaKind === 'image' ? 'media-image' : 'media-video';
-    return `<article class="task-row platform-${escape(platform)}${library ? ' completed-row' : ''}${state.selectedCompleted.has(key) ? ' row-selected' : ''}" data-key="${escape(key)}">
+    return `<article class="task-row platform-${escape(platform)}${library ? ' completed-row' : ''}${completed ? ' done-row' : ''}${state.selectedCompleted.has(key) ? ' row-selected' : ''}" data-key="${escape(key)}">
       <div class="content-cell">
         ${library && state.manageCompleted ? `<label class="task-select"><input type="checkbox" data-select-key="${escape(key)}" aria-label="选择：${escape(title(job))}" ${state.selectedCompleted.has(key) ? 'checked' : ''}${state.versionBlocked ? ' disabled' : ''}></label>` : ''}
         <div class="task-thumb-wrap ${fallbackClass}${isLoaded ? ' has-cover' : ''}" aria-hidden="true">${imgTag}<div class="media-placeholder" aria-hidden="true">${platformIcon(platform)}<small>${escape(platforms[platform] || '文件')}</small></div></div>
@@ -442,22 +486,23 @@
     const section = $('#tasks-section');
     // refreshSettled 区分「首屏还没读完」与「首次读取就失败」：后者必须立刻
     // 显示离线面板，不能一直挂在骨架上，也不能降级成空库结论。
+    const timeFiltered = library && Boolean(state.library.dateFrom || state.library.dateTo);
     const listState = !state.ready && !state.refreshSettled ? 'loading'
       : !state.ready ? 'offline'
       : shown.length > 0 ? 'ready'
-      : (Boolean(state.query.trim()) || (library ? state.mediaFilter !== 'all' || state.platformFilter !== 'all' : state.view === 'tasks' && state.filter !== 'all')) ? 'empty-filter'
+      : (Boolean(state.query.trim()) || (library ? state.mediaFilter !== 'all' || state.platformFilter !== 'all' || timeFiltered : state.view === 'tasks' && state.filter !== 'all')) ? 'empty-filter'
       : 'empty-first';
     section.dataset.listState = listState;
     $('#offline-panel').hidden = listState !== 'offline';
     const empty = $('#empty-state');
     empty.hidden = shown.length > 0 || !state.ready || !$('#list-error').hidden;
     const searching = Boolean(state.query.trim());
-    const filtered = searching || (library ? state.mediaFilter !== 'all' || state.platformFilter !== 'all' : state.view === 'tasks' && state.filter !== 'all');
+    const filtered = searching || (library ? state.mediaFilter !== 'all' || state.platformFilter !== 'all' || timeFiltered : state.view === 'tasks' && state.filter !== 'all');
     const scopeCount = library ? (state.library.total || matched.length) : state.view === 'tasks' ? counts.unfinished : jobs.length;
     state.emptyAction = filtered ? 'reset' : state.view === 'tasks' && counts.completed ? 'completed' : 'add';
     empty.querySelector('h3').textContent = filtered ? library ? '没有找到匹配的内容' : '没有匹配的未完成任务' : library ? '还没有下载完成的内容' : state.view === 'tasks' ? '暂无未完成任务' : '从一条喜欢的链接开始';
-    empty.querySelector('p').textContent = filtered ? '试试其他关键词，或清除筛选查看当前页面的全部结果。' : library ? '成功下载的内容会自动出现在这里；部分完成的任务仍在“下载任务”中。' : state.view === 'tasks' ? counts.completed ? '下载好的内容已经收纳到“已完成”。' : '添加分享链接后，可以在这里查看进度和处理下载问题。' : '粘贴上方分享链接，下载任务会出现在这里。';
-    $('#empty-action').textContent = filtered ? '清除筛选' : state.emptyAction === 'completed' ? '查看已完成' : library ? '去添加下载' : '新建下载';
+    empty.querySelector('p').textContent = filtered ? '试试其他关键词，或清除筛选查看当前页面的全部结果。' : library ? '成功下载的内容会自动出现在这里；部分完成的任务仍在“下载任务”中。' : state.view === 'tasks' ? counts.completed ? '下载好的内容已经收纳到“资料库”。' : '添加分享链接后，可以在这里查看进度和处理下载问题。' : '粘贴上方分享链接，下载任务会出现在这里。';
+    $('#empty-action').textContent = filtered ? '清除筛选' : state.emptyAction === 'completed' ? '打开资料库' : library ? '去添加下载' : '新建下载';
     const illustration = $('#empty-illustration');
     if (illustration) {
       illustration.src = filtered || listState !== 'empty-first' ? '/static/media/empty-result.webp' : '/static/media/empty-first.webp';
@@ -466,12 +511,12 @@
     $('#task-summary').textContent = !state.ready
       ? (state.everLoaded ? '暂时无法读取任务 · 显示最后一次成功读取的内容' : '暂时无法读取任务')
       : state.view === 'home' ? `最近 ${shown.length} 个任务 · ${counts.unfinished} 个未完成 · ${counts.completed} 个已完成`
-      : library ? `已载入 ${matched.length} 条${state.library.total ? ` / 共约 ${state.library.total} 条` : ''}${filtered ? ' · 当前筛选' : ''}`
+      : library ? `第 ${state.library.page}/${state.library.pageCount} 页 · 共约 ${state.library.total} 条${filtered ? ' · 当前筛选' : ''}`
       : `${scopeCount} 个未完成任务${filtered ? ` · 当前筛选 ${matched.length} 个` : ''}`;
     $('#task-footer-note').textContent = library
-      ? `${state.library.indexStatus && state.library.indexStatus !== 'ready' ? '索引重建中 · 显示回退结果 · ' : ''}移除记录不会删除本地文件`
+      ? `${state.library.indexStatus && state.library.indexStatus !== 'ready' ? '索引重建中 · 显示回退结果 · ' : ''}页数按索引估算 · 移除记录不会删除本地文件`
       : '文件保存在本机 · 不上传';
-    updateLibraryMore();
+    updateLibraryPager();
     // 移动端底部 Tab 同步未完成计数；不依赖侧栏的 #nav-count（窄屏侧栏隐藏）。
     const mobileCount = document.querySelector('.mobile-tabs .count');
     if (mobileCount) mobileCount.textContent = counts.unfinished;
@@ -520,6 +565,19 @@
     const width = Number(match[1]), height = Number(match[2]), edge = Math.min(width, height);
     return [360, 480, 720, 1080, 1440, 2160, 4320].includes(edge) ? `${edge}p${height > width ? ' 竖屏' : ''}` : `${width} × ${height}`;
   }
+  // 实际分辨率高于请求档位时给出提示；仅对真正应用画质规格的平台生效。
+  function qualityMismatchNote(job, item) {
+    if (!QUALITY_SUPPORTED_PLATFORMS.has(canonicalPlatform(job.platform))) return '';
+    // 图集 / 图文 / Live Photo 走抖音图片通道，始终保存已验证的最高分辨率；
+    // 画质档位不参与下载。对它们提示「高于请求规格」既误导又无法通过改档修复。
+    if (item?.media_type === 'image' || item?.media_type === 'live' || item?.metadata?.live_photo) return '';
+    const cap = qualityShortEdges[job.quality] || 0;
+    if (!cap) return '';
+    const match = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(item.resolution || '');
+    if (!match) return '';
+    const edge = Math.min(Number(match[1]), Number(match[2]));
+    return edge > cap ? `实际分辨率高于请求规格（${qualityLabel(job.quality)}）` : '';
+  }
   function detailParent(path) {
     const value = String(path || ''), end = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
     return end === 0 || end === 2 && value[1] === ':' ? value.slice(0, end + 1) : end > 0 ? value.slice(0, end) : '';
@@ -561,6 +619,7 @@
   function detailItem(job, item) {
     const files = detailFiles(item), parts = [];
     const quality = detailQuality(item); if (quality) parts.push(quality);
+    const mismatch = qualityMismatchNote(job, item); if (mismatch) parts.push(mismatch);
     const extensions = [...new Set(files.map(file => file.name.includes('.') ? file.name.split('.').pop().toUpperCase() : '').filter(Boolean))];
     if (extensions.length) parts.push(extensions.join(' / '));
     if (files.length && files.every(file => Number.isFinite(file.size_bytes))) parts.push(detailSize(files.reduce((sum, file) => sum + file.size_bytes, 0)));
@@ -620,7 +679,7 @@
     if (directory) html += `<section class="detail-location" aria-label="保存位置"><div>${icon('folder')}<span>保存位置</span><strong title="${escape(directory)}">${escape(directory)}</strong></div>${detailButton('copy-directory', '复制目录', { text: true })}</section>`;
     html += `<section class="detail-contents" aria-label="下载内容"><h3>下载内容${summary.total ? `<span>${summary.total} 项</span>` : ''}</h3>${items.length ? items.map(item => detailItem(job, item)).join('') : `<p class="detail-empty">${job.status === 'discovering' || job.status === 'queued' ? '作品信息将在解析后显示。' : '此任务尚未生成可用的文件记录。'}</p>`}</section>`;
     const date = value => value && !Number.isNaN(new Date(value).getTime()) ? new Date(value).toLocaleString('zh-CN') : '—';
-    html += `<details class="detail-technical" data-detail-section="technical"><summary>技术详情</summary><dl><dt>任务编号</dt><dd>${escape(job.id)}</dd><dt>创建时间</dt><dd>${escape(date(job.created_at))}</dd>${job.finished_at ? `<dt>结束时间</dt><dd>${escape(date(job.finished_at))}</dd>` : ''}<dt>来源链接</dt><dd class="detail-url">${escape(job.source_url || '—')}</dd></dl>${items.map(item => `<div class="detail-technical-item"><strong>${escape(item.title || item.id)}</strong>${item.resolution ? `<p>分辨率：${escape(item.resolution)}</p>` : ''}${item.selected_format ? `<p>提取器格式编号：${escape(item.selected_format)}</p>` : ''}${item.diagnostic_code ? `<p>诊断编号：${escape(item.diagnostic_code)}</p>` : ''}${detailFiles(item).map(file => `<p class="detail-path">${escape(file.path)}</p>`).join('')}</div>`).join('')}</details>`;
+    html += `<details class="detail-technical" data-detail-section="technical"><summary>技术详情</summary><dl><dt>任务编号</dt><dd>${escape(job.id)}</dd><dt>创建时间</dt><dd>${escape(date(job.created_at))}</dd>${job.finished_at ? `<dt>结束时间</dt><dd>${escape(date(job.finished_at))}</dd>` : ''}<dt>请求规格</dt><dd>${escape(job.quality ? qualityLabel(job.quality) : '—')}</dd><dt>来源链接</dt><dd class="detail-url">${escape(job.source_url || '—')}</dd></dl>${items.map(item => `<div class="detail-technical-item"><strong>${escape(item.title || item.id)}</strong>${item.resolution ? `<p>分辨率：${escape(item.resolution)}</p>` : ''}${item.selected_format ? `<p>提取器格式编号：${escape(item.selected_format)}</p>` : ''}${item.diagnostic_code ? `<p>诊断编号：${escape(item.diagnostic_code)}</p>` : ''}${detailFiles(item).map(file => `<p class="detail-path">${escape(file.path)}</p>`).join('')}</div>`).join('')}</details>`;
     detailReplace($('#details-content'), html);
     const action = (name, label, primary = false, disabled = false) => detailButton('job', label, { jobAction: name, primary, disabled });
     let actions = '';
@@ -850,11 +909,21 @@
       ? `已选 ${count} 个平台 × 每平台 ${limit} 条，合计最多 ${total} 条（多平台总计上限 ${SEARCH_TOTAL_CAP} 条）。`
       : `多平台合计最多返回 ${SEARCH_TOTAL_CAP} 条。`;
   }
+  // #search-message 的语义写入：默认红色错误条；ok=成功反馈（绿）、info=中性提示（灰）。
+  // 「已创建 N 个任务」「没有找到结果」不该再渲染成红色错误（iact-9）。测试桩节点
+  // 没有 classList，用可选链保证桩环境下静默降级为纯文本写入。
+  function setSearchMessage(text, kind) {
+    const el = $('#search-message');
+    if (!el) return;
+    el.textContent = text;
+    el.classList?.toggle('form-message-ok', kind === 'ok');
+    el.classList?.toggle('form-message-info', kind === 'info');
+  }
   async function openSearch() {
     const dialog = $('#search-dialog'); if (!dialog) return;
     $('#search-results-section').hidden = true;
     $('#search-results').innerHTML = '';
-    $('#search-message').textContent = '';
+    setSearchMessage('');
     $('#search-selected-count').textContent = '0';
     $('#search-download-selected').disabled = true;
     $('#search-image-state').textContent = '';
@@ -912,13 +981,13 @@
     const query = ($('#search-query')?.value || '').trim();
     const imageUrl = ($('#search-image-url')?.value || '').trim();
     const image = searchImageDataUrl || imageUrl;
-    if (!query && !image) { $('#search-message').textContent = '请输入描述或选择图片。'; return; }
+    if (!query && !image) { setSearchMessage('请输入描述或选择图片。'); return; }
     const platforms = selectedSearchPlatforms();
-    if (!platforms.length) { $('#search-message').textContent = '请至少选择一个平台。'; return; }
+    if (!platforms.length) { setSearchMessage('请至少选择一个平台。'); return; }
     const limit = Number($('#search-limit')?.value || 10);
     const button = $('#search-submit');
     state.searchBusy = true; button.disabled = true; button.textContent = '搜索中…';
-    $('#search-message').textContent = '';
+    setSearchMessage('');
     // 每次提交都从空白结果开始：请求失败时若保留上一次的候选，用户会把旧
     // 结果误认为当前查询的结果（openSearch 打开弹窗时同样是这份重置）。
     $('#search-results-section').hidden = true;
@@ -941,7 +1010,7 @@
       if (state.searchRequestId !== requestId) return;
       renderSearchResults(data);
     } catch (error) {
-      if (state.searchRequestId === requestId) $('#search-message').textContent = localize(error.message);
+      if (state.searchRequestId === requestId) setSearchMessage(localize(error.message));
     } finally {
       state.searchBusy = false; button.disabled = false; button.textContent = '搜索';
     }
@@ -976,7 +1045,7 @@
     }).join('');
     $('#search-results').hidden = state.searchHits.length === 0;
     if (!state.searchHits.length) {
-      $('#search-message').textContent = '没有找到结果，试试换个描述或减少平台限制。';
+      setSearchMessage('没有找到结果，试试换个描述或减少平台限制。', 'info');
     } else if (section.scrollIntoView) {
       // 结果列表在表单下方：搜索完成后直接带到可视区域，避免用户找不到。
       section.scrollIntoView({ block: 'nearest' });
@@ -1015,7 +1084,8 @@
     const parts = [`已创建 ${created} 个任务`];
     if (skipped) parts.push(`跳过 ${skipped} 个已有任务`);
     if (failed) parts.push(`${failed} 个创建失败`);
-    $('#search-message').textContent = parts.join('，') + '。';
+    // 有失败项保持错误红；纯成功为绿、全部被跳过为中性灰，与文案语义一致
+    setSearchMessage(parts.join('，') + '。', failed ? undefined : created ? 'ok' : 'info');
     if (created) { toast(`已添加 ${created} 个下载任务`); await refresh(); }
     updateSearchCount();
   }
@@ -1096,7 +1166,8 @@
 
   function persistUiState() {
     try {
-      localStorage.setItem(UI_STATE_KEY, JSON.stringify({view: state.view, filter: state.filter, mediaFilter: state.mediaFilter, platformFilter: state.platformFilter, sortOrder: state.sortOrder, query: state.query}));
+      const lib = state.library;
+      localStorage.setItem(UI_STATE_KEY, JSON.stringify({view: state.view, filter: state.filter, mediaFilter: state.mediaFilter, platformFilter: state.platformFilter, sortOrder: state.sortOrder, query: state.query, downloadQuality: selectedQuality(), timeField: lib.timeField, dateFrom: lib.dateFrom, dateTo: lib.dateTo}));
       localStorage.setItem(UI_DRAFT_KEY, $('#share-input')?.value || '');
     } catch { /* 本机隐私模式下 localStorage 可能不可用，静默降级为内存态 */ }
   }
@@ -1110,6 +1181,13 @@
       if (['all','douyin','selected-douyin','kuaishou','wechat','xiaohongshu','bilibili','youtube','other'].includes(saved.platformFilter)) state.platformFilter = saved.platformFilter;
       if (['newest','oldest','title'].includes(saved.sortOrder)) state.sortOrder = saved.sortOrder;
       if (typeof saved.query === 'string') { state.query = saved.query; state.queries[state.view] = saved.query; }
+      if (LIBRARY_TIME_FIELDS.has(saved.timeField)) state.library.timeField = saved.timeField;
+      const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+      if (isDate(saved.dateFrom)) state.library.dateFrom = saved.dateFrom;
+      if (isDate(saved.dateTo)) state.library.dateTo = saved.dateTo;
+      // 页码不持久化：索引变化后旧页码可能越界，恢复时固定第 1 页。
+      state.library.page = 1;
+      if (QUALITY_VALUES.has(saved.downloadQuality) && $('#download-quality')) $('#download-quality').value = saved.downloadQuality;
       const draft = localStorage.getItem(UI_DRAFT_KEY) || '';
       if (draft && $('#share-input')) $('#share-input').value = draft;
     } catch { /* 损坏的本地状态不影响首屏，按默认工作台启动 */ }
@@ -1151,8 +1229,15 @@
     $('#task-search').setAttribute('aria-label', library ? '搜索已完成内容的标题或作者' : '搜索未完成任务的标题或作者');
     $$('.nav-button[data-view]').forEach(b => { const selected = b.dataset.view === state.view; b.classList.toggle('selected', selected); selected ? b.setAttribute('aria-current','page') : b.removeAttribute('aria-current'); });
     updateComposerCompact();
+    // 切回资料库时同样要校验恢复出来的日期区间，避免非法参数进入请求。
+    if (library) libraryTimeInvalid();
     persistUiState();
     render();
+    // 进出资料库都先作废在途分页请求，避免切走后旧响应写入 state.jobs。
+    if (previousView !== state.view && (previousView === 'completed' || state.view === 'completed')) {
+      invalidateLibraryPending();
+      state.library.page = 1;
+    }
     // 进入资料库走分页首页；离开时恢复完整任务表，避免其它视图看到半页数据。
     if (state.everLoaded && previousView !== state.view && (previousView === 'completed' || state.view === 'completed')) refresh();
   }
@@ -1165,13 +1250,18 @@
     if (state.view === 'completed') {
       state.mediaFilter = 'all'; state.platformFilter = 'all';
       $('#completed-platform').value = 'all';
+      state.library.timeField = 'created'; state.library.dateFrom = ''; state.library.dateTo = '';
+      if ($('#library-time-field')) $('#library-time-field').value = 'created';
+      if ($('#library-date-from')) $('#library-date-from').value = '';
+      if ($('#library-date-to')) $('#library-date-to').value = '';
+      libraryTimeInvalid();
     }
     state.selectedCompleted.clear(); render();
     if (state.view === 'completed') scheduleLibraryReload();
   }
   function addDownload() { view('home'); $('#share-input').focus(); }
 
-  // ---- 资料库：走后端 GET /api/jobs?view=library 的游标分页 ----------------
+  // ---- 资料库：走后端 GET /api/jobs?view=library 的页码分页 ----------------
   // 后端 LibraryItem 只有汇总字段，没有 items/revision/source_url（app/models.py）。
   // 这里补成现有任务行/详情能复用的任务对象；真实文件明细在打开详情时再按需取。
   function libraryJob(item) {
@@ -1182,6 +1272,7 @@
       author: item.author || undefined,
       status: item.status,
       created_at: item.created_at,
+      finished_at: item.finished_at || undefined,
       revision: 0,
       items: [{
         id: `${item.id}-library`,
@@ -1197,94 +1288,200 @@
       total_bytes: item.total_bytes,
       missing_files: item.missing_files,
       cover_url: item.cover_url,
+      // 资料库详情要显示任务创建时选定的规格；缺省按原画，旧数据不会破相。
+      quality: QUALITY_VALUES.has(item.quality) ? item.quality : 'original',
       libraryEntry: true,
     };
   }
-  function libraryQueryParts(cursor) {
-    const parts = ['view=library', `limit=${LIBRARY_PAGE_SIZE}`, `q=${encodeURIComponent(state.query)}`];
+  function librarySignature() {
+    const lib = state.library;
+    return [state.query, state.platformFilter, state.mediaFilter, state.sortOrder, lib.timeField, lib.dateFrom, lib.dateTo].join('|');
+  }
+  function libraryTimeInvalid() {
+    const lib = state.library;
+    const invalid = Boolean(lib.dateFrom && lib.dateTo && lib.dateFrom > lib.dateTo);
+    const errorNode = $('#library-time-error');
+    if (errorNode) errorNode.textContent = invalid ? '起始日期不能晚于结束日期' : '';
+    return invalid;
+  }
+  // 统一作废在途请求：调度筛选变更时就调用，而不是等 debounce 定时器触发。
+  function invalidateLibraryPending() {
+    const lib = state.library;
+    lib.requestId += 1;
+    if (lib.abort) { try { lib.abort.abort(); } catch {} lib.abort = null; }
+    lib.loading = false;
+    const clearTimer = typeof clearTimeout !== 'undefined' ? clearTimeout : window?.clearTimeout;
+    if (libraryReloadTimer && clearTimer) { clearTimer(libraryReloadTimer); libraryReloadTimer = null; }
+    if (libraryObserver) { try { libraryObserver.disconnect(); } catch {} libraryObserver = null; }
+  }
+  // 日期控件给的是本地 YYYY-MM-DD，而后端仅日期边界固定按 UTC 解释。直接下发
+  // 会让 UTC+8 用户眼中的「24 日」错位到 UTC 23 日：凌晨任务漏检、次日凌晨任务
+  // 误入。这里转换成带本机偏移的 RFC3339：from=本地当日 00:00，to=次日 00:00
+  // （排他），后端原有解析器按 UTC 比较即可，无需改变 API 对仅日期参数的契约。
+  function localDateBoundary(dateString, isTo) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateString || '')) return dateString;
+    const [year, month, day] = dateString.split('-').map(Number);
+    const value = new Date(year, month - 1, day, isTo ? 24 : 0, 0, 0, 0);
+    if (!Number.isFinite(value.getTime())) return dateString;
+    const pad = number => String(number).padStart(2, '0');
+    const offsetMinutes = -value.getTimezoneOffset();
+    const sign = offsetMinutes >= 0 ? '+' : '-';
+    const absolute = Math.abs(offsetMinutes);
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
+      + `T${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`
+      + `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  }
+  function libraryQueryParts() {
+    const lib = state.library;
+    const parts = ['view=library', `limit=${LIBRARY_PAGE_SIZE}`, `q=${encodeURIComponent(state.query)}`, `page=${lib.page}`];
     if (state.platformFilter !== 'all' && state.platformFilter !== 'other') parts.push(`platform=${encodeURIComponent(state.platformFilter)}`);
     if (LIBRARY_BACKEND_MEDIA.has(state.mediaFilter)) parts.push(`media_type=${encodeURIComponent(state.mediaFilter)}`);
     if (LIBRARY_BACKEND_SORTS[state.sortOrder]) parts.push(`sort=${LIBRARY_BACKEND_SORTS[state.sortOrder]}`);
-    if (cursor) parts.push(`cursor=${encodeURIComponent(cursor)}`);
+    const prefix = lib.timeField === 'finished' ? 'finished' : 'created';
+    if (lib.dateFrom) parts.push(`${prefix}_from=${encodeURIComponent(localDateBoundary(lib.dateFrom, false))}`);
+    if (lib.dateTo) parts.push(`${prefix}_to=${encodeURIComponent(localDateBoundary(lib.dateTo, true))}`);
     return parts;
   }
-  async function loadLibrary(reset = false) {
+  // options 兼容旧的布尔写法：loadLibrary(true) 等价于 {reset:true}。
+  // 翻页/筛选以 fire-and-forget 方式调用 loadLibrary，非取消类错误若不在这里
+  // 显式处理就会变成未处理 Promise 拒绝，界面静默保留旧数据且没有任何提示。
+  function reportLibraryLoadFailure(error) {
+    if (error?.aborted) return;
+    const detail = localize(error?.message) || '读取资料库失败，请重试。';
+    const status = $('#library-page-status');
+    if (status) status.textContent = `读取失败：${detail}`;
+    toast(`读取资料库失败：${detail}`, true);
+  }
+  async function loadLibrary(options = {}) {
+    const opts = typeof options === 'boolean' ? { reset: options } : (options || {});
     const lib = state.library;
-    if (lib.loading) {
-      if (!reset) return;
-      lib.requestId += 1; // 让在途的续页响应作废，本次重置优先
-      lib.loading = false;
+    // 上次会话可能保存了起始晚于结束的日期区间。恢复与切回资料库的路径
+    // 不经过日期 change 事件，必须先拦住非法参数，否则后端 400 会被 refresh
+    // 误判为断网，且 #library-time-error 始终为空。
+    if (libraryTimeInvalid()) { invalidateLibraryPending(); updateLibraryPager(); return; }
+    invalidateLibraryPending();
+    const signature = librarySignature();
+    const requestedPage = typeof opts.page === 'number' && Number.isFinite(opts.page)
+      ? Math.max(1, Math.floor(opts.page)) : 1;
+    if (opts.reset || signature !== lib.signature || typeof opts.page === 'number') {
+      lib.signature = signature;
+      lib.page = requestedPage;
+      lib.order = []; lib.wechatKeys = []; lib.exhausted = false;
     }
-    if (!reset && (lib.exhausted || !lib.nextCursor)) return;
+    const firstPage = lib.page === 1;
     const requestId = ++lib.requestId;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    lib.abort = controller;
     lib.loading = true;
-    updateLibraryMore();
+    updateLibraryPager();
     try {
-      const parts = libraryQueryParts(reset ? null : lib.nextCursor);
-      const page = await api(`/api/jobs?${parts.join('&')}`);
-      if (requestId !== lib.requestId) return; // 过期响应（筛选已变更）直接丢弃
+      const parts = libraryQueryParts();
+      const page = await api(`/api/jobs?${parts.join('&')}`, 'GET', undefined, controller ? { signal: controller.signal } : {});
+      // 过期响应（翻页/筛选/离开视图）直接丢弃，绝不写 order/page/nextCursor。
+      if (requestId !== lib.requestId || state.view !== 'completed') return;
       const items = Array.isArray(page?.items) ? page.items : [];
-      if (reset) { lib.order = []; lib.wechatKeys = []; lib.exhausted = false; }
-      const seen = new Set(lib.order);
-      for (const item of items) {
-        const key = put(libraryJob(item));
-        if (!seen.has(key)) { lib.order.push(key); seen.add(key); }
-      }
+      // 每页整体替换，不再 append，避免翻页时把上一页条目带到新页。
+      lib.order = items.map(item => put(libraryJob(item)));
       lib.indexStatus = page?.index_status || 'fallback';
       lib.total = Number(page?.total_estimate) || 0;
-      lib.nextCursor = page?.next_cursor || null;
+      lib.pageCount = Math.max(1, Number(page?.page_count) || 1);
+      lib.page = Math.max(1, Math.min(lib.pageCount, Number(page?.page) || lib.page));
+      lib.hasPrev = Boolean(page?.has_prev);
+      lib.hasNext = Boolean(page?.has_next);
+      lib.nextCursor = page?.next_cursor || null; // 兼容旧消费者，翻页不再依赖它
       lib.exhausted = !lib.nextCursor;
-      if (reset) {
-        // 微信记录存放在 data/wechat-jobs.json，不进索引；单独补齐（无分页端点）。
+      if (firstPage) {
+        // 微信记录存放在 data/wechat-jobs.json，不进索引；只在第 1 页补齐，
+        // 否则翻页会重复显示。后端不索引微信，按同一日期区间在前端过滤。
         try {
-          const wechat = await api('/api/wechat/jobs');
+          const wechat = await api('/api/wechat/jobs', 'GET', undefined, controller ? { signal: controller.signal } : {});
+          if (requestId !== lib.requestId || state.view !== 'completed') return;
+          // 日期控件给的是本地日期，而时间串前 10 位是 UTC 日期：UTC+8 用户
+          // 凌晨的记录会被算到前一天。按浏览器本地时区取 YYYY-MM-DD，与发给
+          // 后端的 localDateBoundary 边界同口径。
+          const localDay = value => {
+            if (!value) return '';
+            const parsed = new Date(value);
+            if (!Number.isFinite(parsed.getTime())) return String(value).slice(0, 10);
+            const pad = number => String(number).padStart(2, '0');
+            return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
+          };
+          const inRange = value => {
+            if (!lib.dateFrom && !lib.dateTo) return true;
+            const day = localDay(value);
+            if (!day) return false;
+            if (lib.dateFrom && day < lib.dateFrom) return false;
+            if (lib.dateTo && day > lib.dateTo) return false;
+            return true;
+          };
+          // 完成时间只能用明确记录完成时刻的字段。旧微信记录没有完成时间时
+          // 不应回退到创建时间，否则按完成时间检索会命中从未完成的记录，
+          // 与使用说明「旧任务没有完成时间记录，按完成时间检索时不会命中」相悖。
+          const timeValue = job => lib.timeField === 'finished'
+            ? (job.finished_at || job.completed_at)
+            : job.created_at;
           lib.wechatKeys = (Array.isArray(wechat) ? wechat : [])
-            .filter(job => job.status === 'completed')
+            .filter(job => job.status === 'completed' && inRange(timeValue(job)))
             .map(job => put(job, true));
         } catch { lib.wechatKeys = []; }
       }
+    } catch (error) {
+      // 主动取消（翻页/筛选/切视图）是正常控制流：invalidateLibraryPending 已
+      // 递增 requestId，finally 不会再写状态。这里吞掉取消错误，避免调用方
+      // （goLibraryPage / scheduleLibraryReload 定时器未 await）产生
+      // unhandledRejection；其它错误继续抛出，交给 refresh() 表达离线态。
+      if (!error?.aborted) throw error;
     } finally {
-      if (requestId === lib.requestId) { lib.loading = false; updateLibraryMore(); }
+      if (requestId === lib.requestId) {
+        lib.loading = false;
+        lib.abort = null;
+        updateLibraryPager();
+      }
     }
   }
   function scheduleLibraryReload() {
     if (state.view !== 'completed') return;
+    invalidateLibraryPending();
+    state.library.page = 1;
+    if (libraryTimeInvalid()) { updateLibraryPager(); return; }
     const setTimer = typeof setTimeout !== 'undefined' ? setTimeout : window?.setTimeout;
-    const clearTimer = typeof clearTimeout !== 'undefined' ? clearTimeout : window?.clearTimeout;
-    if (!setTimer) { loadLibrary(true); return; }
-    if (libraryReloadTimer && clearTimer) clearTimer(libraryReloadTimer);
-    libraryReloadTimer = setTimer(() => { libraryReloadTimer = null; loadLibrary(true); }, 250);
+    if (!setTimer) { loadLibrary({ reset: true }).catch(reportLibraryLoadFailure); return; }
+    libraryReloadTimer = setTimer(() => {
+      libraryReloadTimer = null;
+      if (state.view === 'completed') loadLibrary({ reset: true }).catch(reportLibraryLoadFailure);
+    }, 250);
   }
   function libraryEntries() {
     const keys = [...new Set([...state.library.order, ...state.library.wechatKeys])];
     return keys.map(key => [key, state.jobs.get(key)]).filter(([, job]) => job);
   }
-  function updateLibraryMore() {
-    const wrap = $('#library-more'); if (!wrap) return;
+  function updateLibraryPager() {
+    const wrap = $('#library-pager'); if (!wrap) return;
     const lib = state.library;
-    const hasMore = Boolean(lib.nextCursor) && !lib.exhausted;
-    wrap.hidden = state.view !== 'completed' || (!hasMore && !lib.loading);
-    const button = $('#load-more');
-    if (button) { button.hidden = !hasMore; button.disabled = lib.loading; }
-    const status = $('#library-more-status');
+    wrap.hidden = state.view !== 'completed';
+    const label = $('#library-page-label');
+    if (label) label.textContent = lib.pageCount > 0 ? `第 ${lib.page}/${lib.pageCount} 页` : '第 0/0 页';
+    const prev = $('#library-page-prev');
+    if (prev) prev.disabled = !lib.hasPrev || lib.loading;
+    const next = $('#library-page-next');
+    if (next) next.disabled = !lib.hasNext || lib.loading;
+    const input = $('#library-page-input');
+    if (input) {
+      input.max = String(Math.max(1, lib.pageCount));
+      if (document.activeElement !== input) input.value = String(Math.max(1, lib.page));
+    }
+    const status = $('#library-page-status');
     if (status) status.textContent = lib.loading ? '正在读取…'
-      : hasMore ? `已载入 ${lib.order.length + lib.wechatKeys.length} 条，可继续加载`
-      : '';
-    const sentinel = $('#library-sentinel');
-    if (sentinel) sentinel.hidden = !hasMore || state.view !== 'completed';
-  }
-  function ensureLibraryObserver() {
-    if (libraryObserver || typeof IntersectionObserver === 'undefined') return;
-    const sentinel = $('#library-sentinel'); if (!sentinel) return;
-    libraryObserver = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting) && state.view === 'completed' && !state.versionBlocked) loadLibrary(false);
-    }, {rootMargin: '240px'});
-    libraryObserver.observe(sentinel);
+      : `共约 ${lib.total} 条（微信补充记录不计入分页）`;
   }
 
   async function refresh(options = {}) {
     if (state.refreshing) return;
     state.refreshing = true;
+    // 刷新中的可见反馈：图标旋转 + aria-busy（与资料库分页的「正在读取…」对齐）。
+    // 不用 disabled——后台周期刷新也会走到这里，禁用会抢走按钮焦点。
+    const refreshButton = $('#refresh-button');
+    if (refreshButton) { refreshButton.classList.add('busy'); refreshButton.setAttribute('aria-busy', 'true'); }
     const previousKeys = [...state.jobs.keys()];
     try {
       const health = await api('/api/health');
@@ -1297,9 +1494,9 @@
       if (state.versionBlocked) throw new Error('程序已更新，请先停止服务，再重新启动拾影。');
       let jobs = [], wechatJobs = [];
       if (state.view === 'completed') {
-        // 资料库只按游标取当前页，不再一次性读取全部任务。周期/SSE 刷新带
+        // 资料库只按页码取当前页，不再一次性读取全部任务。周期/SSE 刷新带
         // keepLibrary，保留用户已经翻到的页与筛选结果；显式刷新才重置到第一页。
-        if (!options.keepLibrary) await loadLibrary(true);
+        if (!options.keepLibrary) await loadLibrary({ reset: true });
       } else {
         [jobs, wechatJobs] = await Promise.all([api('/api/jobs'), api('/api/wechat/jobs')]);
         const present = new Set([...jobs.map(j => `j:${j.id}`), ...wechatJobs.map(j => `w:${j.id}`)]);
@@ -1326,6 +1523,8 @@
       if (Date.now() - state.cacheCheckedAt > 15000) loadCache();
       render();
     } catch (error) {
+      // 翻页/筛选/切视图主动取消的在途请求不是离线，静默吞掉。
+      if (error?.aborted) return;
       // 离线态只由 #offline-panel 表达，不再同时把「连接中断」「空库」「正在读取」
       // 三种互相矛盾的提示堆在页面上（UI 审计 :94-104 的已复现缺陷）。
       // 配置损坏的恢复提示仍走 #list-error，独立可见，不被离线面板吞掉。
@@ -1349,7 +1548,10 @@
       if (!state.recovery?.message) $('#list-error').hidden = true;
       state.refreshSettled = true;
       render();
-    } finally { state.refreshing = false; }
+    } finally {
+      state.refreshing = false;
+      if (refreshButton) { refreshButton.classList.remove('busy'); refreshButton.removeAttribute('aria-busy'); }
+    }
   }
   // 提取 URL 并清理尾部标点，保留重复出现；提交等场景仍需去重时用 extractShareLinks。
   function extractShareLinkTokens(text) {
@@ -1437,6 +1639,9 @@
       const remainder = [...result.rejected.map(item => item.url), ...result.unconfirmed].join('\n');
       if (!inputEdited) {
         $('#share-input').value = remainder;
+        // 程序化赋值不触发 input 事件，立即落盘草稿；否则提交过的旧链接会靠
+        // beforeunload 兜底，异常退出（崩溃/强杀）时会在下次启动「回魂」。
+        persistUiState();
       }
       state.filter = 'all'; render(); renderPasteStats(pasteStats);
       if (result.accepted.length) toast(`已添加 ${result.accepted.length} 个下载任务`);
@@ -1476,7 +1681,7 @@
     state.pendingSubmit = { fresh, duplicates };
     $('#duplicate-list').innerHTML = duplicates.slice(0, 5).map(({job}) => `
       <div class="duplicate-item"><strong>${escape(job.title || '未命名任务')}</strong>
-      <span>${escape(platforms[job.platform] || job.platform)} · ${escape(labels[job.status] || job.status)}</span></div>`).join('');
+      <span>${escape(platforms[job.platform] || job.platform)} · ${escape(labels[job.status] || job.status)} · ${escape(qualityLabel(job.quality))}</span></div>`).join('');
     $('#duplicate-message').textContent = duplicates.length > 5 ? `另有 ${duplicates.length - 5} 条重复链接未列出。` : '';
     $('#duplicate-dialog').showModal();
   }
@@ -1691,7 +1896,38 @@
     $$('[data-add-download]').forEach(b => b.addEventListener('click', addDownload));
     $('#completed-platform').addEventListener('change', event => { state.platformFilter = event.target.value; state.selectedCompleted.clear(); render(); scheduleLibraryReload(); });
     $('#completed-sort').addEventListener('change', event => { state.sortOrder = event.target.value; render(); scheduleLibraryReload(); });
-    $('#load-more')?.addEventListener('click', () => loadLibrary(false));
+    // 资料库页码导航：上一页/下一页/跳页。翻页只重取当前页，微信记录不重复补齐。
+    const goLibraryPage = page => {
+      const target = Math.max(1, Math.min(state.library.pageCount, Math.floor(Number(page) || 1)));
+      if (target === state.library.page) return;
+      loadLibrary({ page: target }).catch(reportLibraryLoadFailure);
+    };
+    $('#library-page-prev')?.addEventListener('click', () => goLibraryPage(state.library.page - 1));
+    $('#library-page-next')?.addEventListener('click', () => goLibraryPage(state.library.page + 1));
+    $('#library-page-go')?.addEventListener('click', () => goLibraryPage($('#library-page-input')?.value));
+    $('#library-page-input')?.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); goLibraryPage(event.target.value); }
+    });
+    // 时间检索：变更即回到第 1 页（scheduleLibraryReload 内部重置页码）。
+    const applyLibraryTime = () => {
+      const field = $('#library-time-field'), from = $('#library-date-from'), to = $('#library-date-to');
+      if (field && LIBRARY_TIME_FIELDS.has(field.value)) state.library.timeField = field.value;
+      state.library.dateFrom = from ? (from.value || '') : '';
+      state.library.dateTo = to ? (to.value || '') : '';
+      if (libraryTimeInvalid()) { render(); return; }
+      scheduleLibraryReload();
+    };
+    $('#library-time-field')?.addEventListener('change', applyLibraryTime);
+    $('#library-date-from')?.addEventListener('change', applyLibraryTime);
+    $('#library-date-to')?.addEventListener('change', applyLibraryTime);
+    $('#library-time-apply')?.addEventListener('click', applyLibraryTime);
+    $('#library-time-clear')?.addEventListener('click', () => {
+      state.library.dateFrom = ''; state.library.dateTo = '';
+      if ($('#library-date-from')) $('#library-date-from').value = '';
+      if ($('#library-date-to')) $('#library-date-to').value = '';
+      libraryTimeInvalid();
+      scheduleLibraryReload();
+    });
     $('#manage-completed').addEventListener('click', () => { if (state.versionBlocked) return; manageCompleted(!state.manageCompleted); });
     $('#exit-management').addEventListener('click', () => manageCompleted(false));
     $('#task-list').addEventListener('change', event => {
@@ -1752,6 +1988,7 @@
     if ($('#full-exit')) $('#full-exit').addEventListener('click', fullExit);
     if ($('#preview-button')) $('#preview-button').addEventListener('click', openPreview);
     $('#ai-search-button')?.addEventListener('click', openSearch);
+    $('#download-quality')?.addEventListener('change', persistUiState);
     $('#search-limit')?.addEventListener('change', updateSearchLimitHint);
     $('#search-platforms')?.addEventListener('change', updateSearchLimitHint);
     $('#search-submit')?.addEventListener('click', submitSearch);
@@ -1793,6 +2030,21 @@
     $('#task-search')?.addEventListener('change', persistUiState);
     $('#completed-platform')?.addEventListener('change', persistUiState);
     $('#completed-sort')?.addEventListener('change', persistUiState);
+    $('#library-time-field')?.addEventListener('change', persistUiState);
+    $('#library-date-from')?.addEventListener('change', persistUiState);
+    $('#library-date-to')?.addEventListener('change', persistUiState);
+    // 「更多」菜单交互补全（iact-4）：act() 只在点到菜单项时收起；这里补上
+    // 点击菜单外任意区域与按 ESC 两条路径，避免浮层一直遮挡下方内容。
+    document.addEventListener('click', event => {
+      const openMenus = $$('.task-more[open]');
+      if (!openMenus.length) return;
+      if (openMenus.some(menu => menu.contains(event.target))) return;
+      openMenus.forEach(menu => menu.removeAttribute('open'));
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      $$('.task-more[open]').forEach(menu => menu.removeAttribute('open'));
+    });
     window.addEventListener('beforeunload', persistUiState);
   }
   // ---- 预览选集 -------------------------------------------------------------
@@ -1883,6 +2135,8 @@
         $('#share-input').value = '';
         toast(`已启动下载，已选 ${item_ids.length} 项`);
       }
+      // 与 createAll 相同：程序化清空/回填后立即落盘草稿，不等 beforeunload 兜底
+      persistUiState();
       state.filter = 'all'; render();
     } catch (e) {
       $('#preview-message').textContent = localize(e.message);
@@ -1901,13 +2155,18 @@
   }
 
   async function initialize() {
-    bind(); ensureLibraryObserver(); try { document.documentElement.dataset.theme = localStorage.getItem('shiying-theme') || 'light'; } catch {}
+    bind(); try { document.documentElement.dataset.theme = localStorage.getItem('shiying-theme') || 'light'; } catch {}
     syncThemeIcon();
     restoreUiState();
     // 恢复筛选控件的值与内部 state 对齐，避免「视图回到资料库但下拉仍是全部」。
     if ($('#task-search')) $('#task-search').value = state.query;
     if ($('#completed-platform')) $('#completed-platform').value = state.platformFilter;
     if ($('#completed-sort')) $('#completed-sort').value = state.sortOrder;
+    if ($('#library-time-field')) $('#library-time-field').value = state.library.timeField;
+    if ($('#library-date-from')) $('#library-date-from').value = state.library.dateFrom;
+    if ($('#library-date-to')) $('#library-date-to').value = state.library.dateTo;
+    // 启动恢复路径也会落盘倒序区间；先显示区间错误，loadLibrary 会拦住请求。
+    libraryTimeInvalid();
     view(state.view);
     updateLinkInsights();
     loadPlatformCapabilities();

@@ -29,6 +29,7 @@ class SiteIssueCode(str, Enum):
     SECURITY_BLOCKED = "security_blocked"
     LOCAL_CONFIGURATION = "local_configuration"
     SIGNING_QUEUE_TIMEOUT = "signing_queue_timeout"
+    QUALITY_UNAVAILABLE = "quality_unavailable"
     UNKNOWN = "unknown"
 
 
@@ -395,6 +396,14 @@ def classify_site_issue(
         )
     ):
         return SiteIssueCode.LOCAL_CONFIGURATION
+    if (
+        "requested format is not available" in lowered
+        or "none of its verified formats fits the requested" in lowered
+    ):
+        # yt-dlp 与抖音在所选短边档位没有候选时抛出的错误。下载行为是正确的
+        # （故意不兜底下载更高画质），必须引导用户改档，而不是归为 unknown
+        # 后建议“报告 issue”。
+        return SiteIssueCode.QUALITY_UNAVAILABLE
     return SiteIssueCode.UNKNOWN
 
 

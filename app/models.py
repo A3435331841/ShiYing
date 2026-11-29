@@ -82,6 +82,30 @@ class MediaType(str, Enum):
     UNKNOWN = "unknown"
 
 
+class DownloadQuality(str, Enum):
+    """任务级下载规格，以「短边像素上限」表达。
+
+    竖屏 1080x1920 的短边是 1080，属于 1080p；这与抖音画质下限的
+    sorted(短边, 长边) 口径一致（app/douyin.py:quality_floor_dimensions）。
+    ORIGINAL 表示沿用历史行为（YouTube 优先使用 1080p，完全没有
+    1080p 及以下候选时保留历史兜底串，见 discovery._download_format_options）。
+    """
+
+    ORIGINAL = "original"
+    P1080 = "1080p"
+    P720 = "720p"
+    P480 = "480p"
+
+    @property
+    def max_short_edge(self) -> int | None:
+        return {
+            DownloadQuality.ORIGINAL: None,
+            DownloadQuality.P1080: 1080,
+            DownloadQuality.P720: 720,
+            DownloadQuality.P480: 480,
+        }[self]
+
+
 ACTIVE_JOB_STATUSES = {
     JobStatus.QUEUED,
     JobStatus.DISCOVERING,
@@ -166,6 +190,9 @@ class DownloadJob(BaseModel):
     issue_message: str | None = None
     diagnostic_code: str | None = None
     verification_url: str | None = None
+    # 任务级下载规格；旧 state JSON 缺字段时由 Pydantic 填默认值 original，
+    # 无需数据迁移。extra="ignore" 保证未来未知字段不会破坏存量任务。
+    quality: DownloadQuality = DownloadQuality.ORIGINAL
     cookie_browser: str | None = "chrome"
     cookie_profile: str | None = None
     cookie_profile_auto_selected: bool = False
@@ -225,6 +252,8 @@ class LibraryItem(BaseModel):
     status: str
     author: str | None = None
     created_at: str
+    # 完成时间来自 DownloadJob.finished_at，按 UTC ISO 串下发；旧任务可能没有该值。
+    finished_at: str | None = None
     output_dir: str = ""
     total_items: int = 0
     completed_items: int = 0
@@ -232,6 +261,8 @@ class LibraryItem(BaseModel):
     total_bytes: int = 0
     missing_files: int = 0
     cover_url: str
+    # 任务创建时的下载规格；旧任务没有该字段时按原画处理。
+    quality: str = "original"
 
 
 class LibraryPage(BaseModel):
@@ -239,3 +270,8 @@ class LibraryPage(BaseModel):
     next_cursor: str | None = None
     total_estimate: int = 0
     index_status: str = "ready"
+    # 页码分页：均带默认值，旧客户端只关心 items/next_cursor 的行为保持不变。
+    page: int = 1
+    page_count: int = 1
+    has_prev: bool = False
+    has_next: bool = False

@@ -98,6 +98,7 @@
     security_blocked: "异常媒体响应已安全拦截",
     local_configuration: "本机运行环境需要处理",
     signing_queue_timeout: "等待抖音签名通道超时",
+    quality_unavailable: "所选画质档位没有可用格式",
     unknown: "任务执行遇到异常"
   };
 
@@ -117,6 +118,7 @@
     security_blocked: "已拦截",
     local_configuration: "环境异常",
     signing_queue_timeout: "排队等待",
+    quality_unavailable: "画质无候选",
     unknown: "失败"
   };
 
@@ -138,6 +140,7 @@
     security_blocked: "媒体地址出现了未通过安全校验的跳转或响应变化。程序在读取或保存未知响应前已经拦截。",
     local_configuration: "本机缺少或无法启动下载和画质校验需要的组件。",
     signing_queue_timeout: "同一时间只能有一个任务使用抖音签名通道。本任务排队等待另一任务释放通道，15 分钟后仍未轮到，没有开始下载。",
+    quality_unavailable: "所选画质档位在该作品上没有符合短边的可用格式。程序没有静默下载更高画质或未经校验的兜底流。",
     unknown: "程序遇到了尚未归类的异常，暂时无法仅凭现有响应确定网站做了什么。"
   };
 
@@ -157,6 +160,7 @@
     security_blocked: "不要手动放行未知地址。先关闭可能改写 HTTPS 的代理或 VPN，再从原链接重试；若仍复现，只反馈界面显示的安全原因或短指纹，不要发送带签名的完整媒体链接。",
     local_configuration: "按下方技术详情安装或修复缺失组件，然后完全停止并重新启动程序。macOS 缺少 FFprobe/FFmpeg 时运行“brew install ffmpeg”；Windows 或 Linux 请按 README 安装 FFmpeg；浏览器组件缺失时重新运行启动脚本安装依赖。",
     signing_queue_timeout: "等当前正在运行的抖音任务完成或取消后，点击重试即可。若经常同时提交多个抖音任务，请分批提交，或错开主页大任务与单作品任务。",
+    quality_unavailable: "在下载设置里改选其他画质（1080p / 720p / 480p 或原画），再从原链接新建任务重试；已有任务沿用创建时的规格，改设置不会改变旧任务。这不是网站故障，不需要报告 issue 或打开 Chrome 验证。",
     unknown: "先从原链接重试一次；如果相同错误再次出现，请保留已完成文件，并把完整的脱敏技术详情、页面版本号和 build ID 发给开发者。"
   };
 
@@ -353,6 +357,9 @@
     if (/http(?: error)?\s*5\d\d|service unavailable|server unavailable|server error|bad gateway/i.test(text)) return "site_unavailable";
     if (/media endpoint returned http 408|secure media connection failed|incomplete media response|network error|network request failed|connection (?:failed|reset|refused)|timed out|timeout|no media progress|local dns or web filter blocked|blocked[.]dnsfilter[.]com|网络(?:错误|异常|超时|中断|请求失败)|连接(?:失败|断开|超时|重置|已重置)|请求超时|读取超时|超时断开/i.test(text)) return "network_error";
     if (/ffprobe was not found|ffprobe was found but could not be started|ffmpeg was not found|playwright/i.test(text)) return "local_configuration";
+    // 显式档位没有候选：yt-dlp 抛英文原文，抖音分支抛本地化前的英文串。
+    // 两者都不是未知异常，不能显示“报告 issue”的建议。
+    if (/requested format is not available|none of its verified formats fits the requested/i.test(text)) return "quality_unavailable";
     if (canonicalStatus(entity) === "needs_auth") {
       if (!explicitlyNotAuth && /captcha|verification challenge|verify you are human|验证码|安全验证/i.test(text)) return "verification_required";
       return "login_required";
@@ -1614,6 +1621,20 @@
     }
     if (text.includes("Media server returned a video below its declared") || text.includes("Downloaded video bitrate was below its verified highest-quality media endpoint") || text.includes("Downloaded video size did not match its verified highest-quality media endpoint") || text.includes("Downloaded video duration did not match its verified media metadata") || text.includes("verified highest-quality video has no duration fingerprint") || text.includes("verified highest-quality video has no bitrate or complete size fingerprint") || text.includes("Media response changed after quality verification")) {
       return "最终下载文件与已验证的最高画质不一致，可能被替换成低清流。程序已删除临时文件且不会覆盖已有文件；请稍后重试。";
+    }
+    // yt-dlp 平台（B站 / YouTube）在所选档位没有候选时只抛英文原文，且常附带
+    // “Please report this issue on GitHub”。这不是未知异常，应当像抖音分支一样
+    // 明确引导改选画质，而不是让用户去报告 issue。
+    if (text.includes("Requested format is not available")) {
+      return "所选画质档位没有符合短边的可用格式，本次没有下载更高画质或未经校验的兜底流；请在下载设置中改选其他画质（1080p / 720p / 480p 或原画）后，从原链接新建任务重试。这不是网站故障，不需要打开 Chrome 验证，也不需要报告 issue。";
+    }
+    // 用户显式选档后无已验证候选：与相邻的最高画质失败串不同，这里要保留
+    // 请求的档位和短边上限，否则中文界面会直出英文原文（composeIssueMessage）。
+    if (text.includes("none of its verified formats fits the requested")) {
+      const match = /fits the requested (\S+) \(short edge <= (\d+)\)/.exec(text);
+      const quality = match ? (match[1] === "original" ? "原画" : match[1]) : "所选画质";
+      const cap = match && match[1] !== "original" ? `，短边不超过 ${match[2]} 像素` : "";
+      return `已发现该抖音作品，但没有符合所选画质（${quality}${cap}）的已验证候选。为避免下载更高画质或未经校验的兜底流，本次没有下载；请改选其他画质后重试。不需要打开 Chrome 验证。`;
     }
     if (!text.includes("Douyin media was discovered") && !text.includes("Douyin profile media was discovered")) return text;
 

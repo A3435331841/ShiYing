@@ -130,6 +130,18 @@ from app.errors import (
             "无法解析小红书分享链接，请检查网络并重新复制链接。",
             SiteIssueCode.NETWORK_ERROR,
         ),
+        (
+            "[youtube] x: Requested format is not available. Please report this issue on GitHub.",
+            SiteIssueCode.QUALITY_UNAVAILABLE,
+        ),
+        (
+            "[Bilibili] BV1xx: Requested format is not available",
+            SiteIssueCode.QUALITY_UNAVAILABLE,
+        ),
+        (
+            "Douyin media was discovered, but none of its verified formats fits the requested 480p (short edge <= 480).",
+            SiteIssueCode.QUALITY_UNAVAILABLE,
+        ),
     ],
 )
 def test_classify_site_issue_corpus(

@@ -55,7 +55,14 @@ from ..errors import (
     classify_site_issue,
     is_explicit_rate_limit_message,
 )
-from ..models import DownloadItem, MediaType, Platform, SourceKind, TransferProgress
+from ..models import (
+    DownloadItem,
+    DownloadQuality,
+    MediaType,
+    Platform,
+    SourceKind,
+    TransferProgress,
+)
 from ..kuaishou import discover as discover_kuaishou
 from ..kuaishou import is_media_url as is_kuaishou_media_url
 from ..kuaishou import source_identity as kuaishou_source_identity
@@ -887,6 +894,8 @@ class DownloaderConfig:
     filename_limit: int = 180
     temporary_root: str | None = None
     anonymous_douyin: bool = False
+    # 任务级规格；默认 original 保持历史格式串不变（YouTube 仍限制 1080p）。
+    requested_quality: DownloadQuality = DownloadQuality.ORIGINAL
     hls_total_timeout_seconds: float = 6 * 60 * 60
     hls_idle_timeout_seconds: float = 120
 

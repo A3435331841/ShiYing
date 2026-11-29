@@ -56,7 +56,8 @@ from app.errors import (
     SiteIssueCode,
     TemporaryAccessError,
 )
-from app.models import DownloadItem, MediaType, Platform, SourceKind
+from app.engine.discovery import _ShortEdgeFormatSelector
+from app.models import DownloadItem, DownloadQuality, MediaType, Platform, SourceKind
 from app.xiaohongshu import (
     XIAOHONGSHU_MAX_REDIRECTS,
     RemoteAsset,
@@ -7755,6 +7756,35 @@ def test_ytdlp_download_uses_uncapped_best_format_and_reports_progress(
     assert len(outcome.output_paths) == 1
     assert not Path(options["paths"]["temp"]).exists()
     assert not (tmp_path / ".parts").exists()
+
+
+def test_ytdlp_quality_cap_selector_is_bound_before_download(monkeypatch, tmp_path) -> None:
+    FakeYoutubeDL.created_options.clear()
+    monkeypatch.setattr("app.downloader.YoutubeDL", FakeYoutubeDL)
+    engine = MediaDownloader(
+        DownloaderConfig(
+            cookie_browser=None,
+            requested_quality=DownloadQuality.P720,
+        )
+    )
+    item = DownloadItem(
+        id="item-cap",
+        media_id="abcdefghijk",
+        source_url="https://www.youtube.com/watch?v=abcdefghijk",
+        title="Vertical video",
+        media_type=MediaType.VIDEO,
+    )
+
+    engine.download_item(item, Platform.YOUTUBE, tmp_path)
+
+    options = FakeYoutubeDL.created_options[0]
+    selector = options["format"]
+    assert isinstance(selector, _ShortEdgeFormatSelector)
+    assert selector.max_short_edge == 720
+    # transfer 必须在 YoutubeDL 构造完成后绑定实例，否则格式选择阶段无法
+    # 调用 build_format_selector，短边过滤形同虚设。
+    assert selector._ydl is not None
+    assert selector._ydl.options is options
 
 
 def test_douyin_download_disables_partial_resume_between_quality_retries(

@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, AsyncIterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -49,6 +50,7 @@ from .index import JobIndexer, entry_from_job, filter_entries
 from .index.indexer import STATUS_FALLBACK, STATUS_READY
 from .models import (
     DownloadJob,
+    DownloadQuality,
     ItemStatus,
     JobStatus,
     LibraryItem,
@@ -164,6 +166,8 @@ class CreateJobRequest(BaseModel):
     confirmed_experimental: bool = False
     auto_start: bool = True
     item_ids: list[str] | None = Field(default=None, min_length=1)
+    # 非法档位由 Pydantic/FastAPI 返回 422；不传时保持历史原画行为。
+    quality: DownloadQuality = DownloadQuality.ORIGINAL
 
 
 class PreviewRequest(BaseModel):
@@ -879,6 +883,8 @@ def create_job(request: CreateJobRequest):
             "output_root": snapshot.download_dir,
             "cookie_profile": snapshot.chrome_profile,
             "auto_start": request.auto_start,
+            # getattr 兼容直接以 SimpleNamespace 调用本函数的老测试/内部调用。
+            "quality": getattr(request, "quality", DownloadQuality.ORIGINAL),
         }
         if request.item_ids is not None:
             create_kwargs["target_item_ids"] = request.item_ids
@@ -1074,6 +1080,36 @@ def _invalid_input(message: str) -> HTTPException:
     )
 
 
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_time_boundary(raw: str | None, *, is_to: bool) -> str | None:
+    """把 API 的时间边界归一为 UTC ISO 串，供索引/回退路径统一做字符串比较。
+
+    接受 ``YYYY-MM-DD``（仅日期）或 RFC3339 时间；``Z`` 归一为 ``+00:00``，
+    naive 视为 UTC。区间左闭右开：仅日期的 ``to`` 扩到次日 00:00，含当天；
+    带时刻的 ``to`` 是该排他时刻本身。非法/超长串一律 400。
+    """
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or len(raw) > 40:
+        raise _invalid_input("时间参数格式不合法")
+    text = raw.strip()
+    try:
+        if _DATE_ONLY.fullmatch(text):
+            parsed = datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+            if is_to:
+                parsed += timedelta(days=1)
+        else:
+            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+            parsed = datetime.fromisoformat(normalized)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise _invalid_input("时间参数格式不合法") from None
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
 def _library_item(entry) -> LibraryItem | None:
     if not entry.file_paths:
         return None
@@ -1094,6 +1130,7 @@ def _library_item(entry) -> LibraryItem | None:
         status=entry.status,
         author=entry.author or None,
         created_at=entry.created_at,
+        finished_at=getattr(entry, "finished_at", None) or None,
         output_dir=entry.output_dir,
         total_items=entry.total_items,
         completed_items=entry.completed_items,
@@ -1101,6 +1138,7 @@ def _library_item(entry) -> LibraryItem | None:
         total_bytes=entry.total_bytes,
         missing_files=missing,
         cover_url=f"/api/jobs/{entry.job_id}/cover",
+        quality=getattr(entry, "quality", None) or "original",
     )
 
 
@@ -1112,9 +1150,18 @@ def _library_page(
     sort: str,
     cursor: str | None,
     limit: int,
+    page: int = 1,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    finished_from: str | None = None,
+    finished_to: str | None = None,
 ) -> LibraryPage:
     if not 1 <= limit <= 100:
         raise _invalid_input("limit 必须在 1 到 100 之间")
+    if not 1 <= page <= 10000:
+        raise _invalid_input("page 必须在 1 到 10000 之间")
+    if cursor and page > 1:
+        raise _invalid_input("cursor 与 page 不能同时使用")
     if sort not in _LIBRARY_SORTS:
         raise _invalid_input("sort 仅支持 created_desc 或 created_asc")
     if platform:
@@ -1125,35 +1172,84 @@ def _library_page(
     if media_type and media_type not in _LIBRARY_MEDIA_TYPES:
         raise _invalid_input("media_type 仅支持 video、image、unknown 或 mixed")
 
+    raw_created_from, raw_created_to = created_from, created_to
+    raw_finished_from, raw_finished_to = finished_from, finished_to
+    created_from = _parse_time_boundary(created_from, is_to=False)
+    created_to = _parse_time_boundary(created_to, is_to=True)
+    finished_from = _parse_time_boundary(finished_from, is_to=False)
+    finished_to = _parse_time_boundary(finished_to, is_to=True)
+    for lower_raw, upper_raw, lower, upper in (
+        (raw_created_from, raw_created_to, created_from, created_to),
+        (raw_finished_from, raw_finished_to, finished_from, finished_to),
+    ):
+        if lower and upper and lower > upper:
+            raise _invalid_input("时间起始不能晚于结束")
+        # 仅日期的 to 会扩到次日 00:00：from=25 且 to=24 会归一成同一时刻，
+        # 仍需按原始日期判定为倒序区间，否则会静默返回空页。
+        if (
+            isinstance(lower_raw, str) and isinstance(upper_raw, str)
+            and _DATE_ONLY.fullmatch(lower_raw) and _DATE_ONLY.fullmatch(upper_raw)
+            and lower_raw > upper_raw
+        ):
+            raise _invalid_input("时间起始不能晚于结束")
+
     status = indexer.refresh()
-    if status == STATUS_READY:
-        entries, next_cursor, total = indexer.query(
-            q=q,
-            platform=platform,
-            media_type=media_type,
-            sort=sort,
-            cursor=cursor,
-            limit=limit,
-            exists_only=True,
-        )
-    else:
+    query_args = dict(
+        q=q,
+        platform=platform,
+        media_type=media_type,
+        sort=sort,
+        cursor=cursor,
+        limit=limit,
+        exists_only=True,
+        page=page,
+        created_from=created_from,
+        created_to=created_to,
+        finished_from=finished_from,
+        finished_to=finished_to,
+    )
+    def run_query(
+        page_value: int, limit_value: int | None = None
+    ) -> tuple[list, str | None, int]:
+        args = dict(query_args, page=page_value)
+        if limit_value is not None:
+            args["limit"] = limit_value
+        if status == STATUS_READY:
+            return indexer.query(**args)
         fallback_entries = [entry_from_job(job) for job in manager.list_jobs()]
-        entries, next_cursor, total = filter_entries(
-            fallback_entries,
-            q=q,
-            platform=platform,
-            media_type=media_type,
-            sort=sort,
-            cursor=cursor,
-            limit=limit,
-            exists_only=True,
+        return filter_entries(fallback_entries, **args)
+
+    entries, next_cursor, total = run_query(page)
+    page_count = max(1, (total + limit - 1) // limit)
+    if page > page_count:
+        # 只夹回显页码会让 items 仍来自越界 offset，出现「page=末页但 items=[]」
+        # 的自相矛盾状态（数据收缩后用户看到空末页）。重新取末页窗口，让 items
+        # 与回显页码一致；正常页路径完全不变。
+        entries, next_cursor, total = run_query(page_count)
+        page_count = max(1, (total + limit - 1) // limit)
+    if cursor:
+        # 旧游标翻页仍可用，但新字段必须描述实际返回的游标窗口，不能按默认的
+        # page=1 计算。用足够大的 limit 取游标之后的全部条目，反推窗口页码。
+        remaining, _, _ = run_query(1, limit_value=max(limit, 10_000))
+        reported_page = min(
+            max(1, (total - len(remaining)) // limit + 1), page_count
         )
+        has_prev = reported_page > 1
+        has_next = bool(next_cursor)
+    else:
+        reported_page = min(page, page_count)
+        has_prev = reported_page > 1
+        has_next = reported_page < page_count
     items = [item for entry in entries if (item := _library_item(entry)) is not None]
     return LibraryPage(
         items=items,
         next_cursor=next_cursor,
         total_estimate=total,
         index_status=status,
+        page=reported_page,
+        page_count=page_count,
+        has_prev=has_prev,
+        has_next=has_next,
     )
 
 
@@ -1166,6 +1262,11 @@ def list_jobs(
     sort: str = "created_desc",
     cursor: str | None = None,
     limit: int = 50,
+    page: int = 1,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    finished_from: str | None = None,
+    finished_to: str | None = None,
 ):
     if view is None:
         return [_public_job(job) for job in manager.list_jobs()]
@@ -1178,6 +1279,11 @@ def list_jobs(
         sort=sort,
         cursor=cursor,
         limit=limit,
+        page=page,
+        created_from=created_from,
+        created_to=created_to,
+        finished_from=finished_from,
+        finished_to=finished_to,
     )
 
 

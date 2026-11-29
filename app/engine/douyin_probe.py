@@ -1417,6 +1417,8 @@ class DouyinProbeMixin:
     @staticmethod
     def _highest_verified_douyin_format(
         info: dict[str, Any],
+        *,
+        max_short_edge: int | None = None,
     ) -> dict[str, Any] | None:
         verified = [
             value
@@ -1425,19 +1427,37 @@ class DouyinProbeMixin:
             and str(value.get("format_id") or "").startswith("douyin-api-")
             and isinstance(value.get("url"), str)
         ]
-        return max(
-            verified,
-            key=lambda value: (
-                int(value.get("width") or 0) * int(value.get("height") or 0),
+        if max_short_edge is not None:
+            # 只在这里（探测、编解码、质量下限校验之后）过滤：竖屏 1080x1920
+            # 的短边是 1080，属于 1080p。绝不放宽前面的 fail-closed 门槛，
+            # 也不接受未验证的兜底源。
+            verified = [
+                value
+                for value in verified
+                if min(
+                    int(value.get("width") or 0), int(value.get("height") or 0)
+                )
+                <= max_short_edge
+            ]
+        def sort_key(value: dict[str, Any]) -> tuple:
+            width = int(value.get("width") or 0)
+            height = int(value.get("height") or 0)
+            ties = (
                 int(
                     value.get("_douyin_probe_bit_rate")
                     or round(float(value.get("tbr") or 0) * 1_000)
                 ),
                 int(value.get("filesize") or 0),
                 str(value.get("_douyin_requested_ratio") or "") == "default",
-            ),
-            default=None,
-        )
+            )
+            if max_short_edge is not None:
+                # 显式档位要先选短边最大的候选：不同宽高比时更大的面积可能
+                # 来自更窄的超宽流，按面积优先会选中低于请求档位的流。
+                return (min(width, height), width * height, *ties)
+            # 原画档保持历史面积优先，旧任务与旧数据行为不变。
+            return (width * height, *ties)
+
+        return max(verified, key=sort_key, default=None)
     def _select_highest_douyin_live_photo_asset(
         self,
         ydl: YoutubeDL,

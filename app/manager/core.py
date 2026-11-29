@@ -60,6 +60,7 @@ from ..models import (
     RETRYABLE_ITEM_STATUSES,
     DownloadItem,
     DownloadJob,
+    DownloadQuality,
     ItemStatus,
     JobStatus,
     ManagerEvent,
@@ -590,6 +591,7 @@ class DownloadManager(
         cookie_profile: str | None = None,
         auto_start: bool = True,
         target_item_ids: list[str] | None = None,
+        quality: DownloadQuality = DownloadQuality.ORIGINAL,
     ) -> DownloadJob:
         url_info = identify_url(url)
         try:
@@ -625,6 +627,10 @@ class DownloadManager(
             cookie_profile=cookie_profile,
             cookie_profile_auto_selected=cookie_profile_auto_selected,
             selected_item_ids=list(target_item_ids) if target_item_ids is not None else None,
+            # DownloadQuality(...) 对字符串/枚举都接受；非法值抛 ValueError，
+            # 由 API 层 _http_error 转成 400。字段随 store.save 落盘，
+            # 因此暂停/重试/重启后仍沿用建任务时的规格。
+            quality=DownloadQuality(quality),
         )
         with self._lock:
             self._jobs[job.id] = job
@@ -1595,6 +1601,8 @@ class DownloadManager(
             self.downloader_config,
             cookie_browser=job.cookie_browser,
             cookie_profile=job.cookie_profile,
+            # 唯一注入点：发现与下载都复用此引擎，start/retry/resume 无需改动。
+            requested_quality=job.quality,
         )
         return MediaDownloader(config)
     def _await_stopped_future(self, job_id: str) -> None:

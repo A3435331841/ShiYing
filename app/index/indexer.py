@@ -9,7 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .backend import PLATFORM_LABELS, IndexBackend, IndexedJob, entry_has_existing_file
+from ..models import DownloadQuality
+from .backend import (
+    PLATFORM_LABELS,
+    IndexBackend,
+    IndexedJob,
+    entry_has_existing_file,
+    normalize_utc_iso,
+)
 from .sqlite_backend import (
     SORT_CREATED_ASC,
     SUPPORTED_SORTS,
@@ -26,6 +33,14 @@ LIBRARY_STATUSES = frozenset({"completed", "partial"})
 
 def _iso_from_mtime(mtime: float) -> str:
     return datetime.fromtimestamp(mtime, timezone.utc).isoformat()
+
+
+def _quality_value(value: object) -> str:
+    """归一索引里的画质字段；旧任务没有该字段时按原画处理。"""
+    try:
+        return DownloadQuality(value).value
+    except (ValueError, TypeError):
+        return DownloadQuality.ORIGINAL.value
 
 
 def _media_type(values: Iterable[str | None]) -> str:
@@ -83,6 +98,9 @@ def build_entry(path: Path) -> IndexedJob | None:
     created_at = payload.get("created_at")
     if not isinstance(created_at, str) or not created_at:
         created_at = _iso_from_mtime(stat.st_mtime)
+    # 归一到 UTC ISO，保证时间区间的字符串比较对历史 naive/Z 时间也成立。
+    created_at = normalize_utc_iso(created_at)
+    finished_at = normalize_utc_iso(payload.get("finished_at"))
     return IndexedJob(
         job_id=job_id,
         revision=int(payload.get("revision") or 0),
@@ -100,6 +118,8 @@ def build_entry(path: Path) -> IndexedJob | None:
         failed_items=int(payload.get("failed_items") or 0),
         file_paths=tuple(paths),
         total_bytes=total_bytes,
+        finished_at=finished_at,
+        quality=_quality_value(payload.get("quality")),
     )
 
 
@@ -130,13 +150,17 @@ def entry_from_job(job) -> IndexedJob:
         title=(first.title if first and first.title else job.source_url or job.id),
         author=job.author or (first.author if first and first.author else ""),
         source_url=job.source_url,
-        created_at=job.created_at.isoformat(),
+        created_at=normalize_utc_iso(job.created_at.isoformat()),
+        finished_at=normalize_utc_iso(
+            job.finished_at.isoformat() if job.finished_at is not None else ""
+        ),
         output_dir=job.output_dir or job.output_root,
         total_items=job.total_items,
         completed_items=job.completed_items,
         failed_items=job.failed_items,
         file_paths=tuple(paths),
         total_bytes=total_bytes,
+        quality=_quality_value(getattr(job, "quality", None)),
     )
 
 
@@ -150,9 +174,21 @@ def filter_entries(
     cursor: str | None = None,
     limit: int = 50,
     exists_only: bool = False,
+    page: int = 1,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    finished_from: str | None = None,
+    finished_to: str | None = None,
 ) -> tuple[list[IndexedJob], str | None, int]:
+    """资料库筛选：过滤先于分页，total 是过滤后的全量（与 SQL 后端同口径）。
+
+    ``cursor`` 走原有单向游标语义（旧调用保持不变）；否则按 ``page`` 做 offset
+    切片。时间区间为左闭右开 ``[from, to)``，空完成时间不参与完成时间筛选。
+    """
     if sort not in SUPPORTED_SORTS:
         raise ValueError(f"unsupported sort: {sort}")
+    if cursor and page > 1:
+        raise ValueError("cursor and page are mutually exclusive")
     selected = [entry for entry in entries if entry.status in LIBRARY_STATUSES]
     if platform:
         selected = [entry for entry in selected if entry.platform == platform]
@@ -171,6 +207,22 @@ def filter_entries(
         ]
     if exists_only:
         selected = [entry for entry in selected if entry_has_existing_file(entry)]
+    if created_from:
+        selected = [entry for entry in selected if entry.created_at >= created_from]
+    if created_to:
+        selected = [entry for entry in selected if entry.created_at < created_to]
+    if finished_from:
+        selected = [
+            entry
+            for entry in selected
+            if entry.finished_at and entry.finished_at >= finished_from
+        ]
+    if finished_to:
+        selected = [
+            entry
+            for entry in selected
+            if entry.finished_at and entry.finished_at < finished_to
+        ]
     reverse = sort != SORT_CREATED_ASC
     selected.sort(key=lambda entry: (entry.created_at, entry.job_id), reverse=reverse)
     total = len(selected)
@@ -191,13 +243,17 @@ def filter_entries(
                 for entry in selected
                 if (entry.created_at, entry.job_id) < (created_at, job_id)
             ]
-    page = selected[:limit]
+        offset = 0
+    else:
+        offset = max(0, page - 1) * max(0, limit)
+    paged_size = len(selected)
+    result = selected[offset : offset + limit]
     next_cursor = (
-        encode_cursor(page[-1].created_at, page[-1].job_id)
-        if len(selected) > limit and page
+        encode_cursor(result[-1].created_at, result[-1].job_id)
+        if result and offset + len(result) < paged_size
         else None
     )
-    return page, next_cursor, total
+    return result, next_cursor, total
 
 
 class JobIndexer:
@@ -340,6 +396,11 @@ class JobIndexer:
         cursor: str | None = None,
         limit: int = 50,
         exists_only: bool = False,
+        page: int = 1,
+        created_from: str | None = None,
+        created_to: str | None = None,
+        finished_from: str | None = None,
+        finished_to: str | None = None,
     ) -> tuple[list[IndexedJob], str | None, int]:
         if self._backend is None:
             raise RuntimeError("index backend unavailable")
@@ -351,6 +412,11 @@ class JobIndexer:
             cursor=cursor,
             limit=limit,
             exists_only=exists_only,
+            page=page,
+            created_from=created_from,
+            created_to=created_to,
+            finished_from=finished_from,
+            finished_to=finished_to,
         )
 
     def rebuild(self) -> int:

@@ -6,6 +6,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+import pytest
+
 from app.index.backend import InMemoryIndexBackend, IndexedJob
 from app.index.indexer import JobIndexer, build_entry, filter_entries
 from app.index.sqlite_backend import SQLiteIndexBackend
@@ -259,6 +261,33 @@ def test_library_query_matches_chinese_platform_label(tmp_path: Path) -> None:
     assert [item.job_id for item in memory.query(q="抖音")[0]] == ["j1"]
 
 
+def test_time_bounds_do_not_switch_fts_token_match_to_like_substring(tmp_path: Path) -> None:
+    """FTS 精确命中被时间边界清零时不得改走 LIKE，否则匹配语义随边界变化。"""
+    early = _entry("j-early", title="abc", created_at="2026-01-15T10:00:00+00:00")
+    late = _entry("j-late", title="abcdef", created_at="2026-12-15T10:00:00+00:00")
+    backend = SQLiteIndexBackend(tmp_path / "index.sqlite")
+    try:
+        backend.rebuild([early, late])
+        unbounded = backend.query(q="abc")
+        assert [item.job_id for item in unbounded[0]] == ["j-early"]
+        assert unbounded[2] == 1
+
+        bounded = backend.query(q="abc", created_from="2026-06-01T00:00:00+00:00")
+        # FTS 的 token 命中 j-early 被边界排除；LIKE 子串会误命中 j-late。
+        assert bounded[0] == []
+        assert bounded[2] == 0
+
+        # 无 FTS 命中时才允许回退 LIKE，且加不加时间边界都用同一口径。
+        partial = backend.query(q="bcd")
+        assert [item.job_id for item in partial[0]] == ["j-late"]
+        bounded_partial = backend.query(
+            q="bcd", created_from="2026-06-01T00:00:00+00:00"
+        )
+        assert [item.job_id for item in bounded_partial[0]] == ["j-late"]
+    finally:
+        backend.close()
+
+
 def test_mixed_video_image_is_indexed_as_video_for_library_filter(tmp_path: Path) -> None:
     """前端把含视频的任务归为 video；索引必须同口径，否则资料库筛选漏项。"""
     state_dir = tmp_path / "state"
@@ -282,3 +311,134 @@ def test_mixed_video_image_is_indexed_as_video_for_library_filter(tmp_path: Path
         assert [item.job_id for item in page] == ["mixed-vi"]
     finally:
         backend.close()
+
+
+# ---- 页码 offset 与创建/完成时间下推 ----------------------------------------
+
+
+def _paged_entries() -> list[IndexedJob]:
+    return [
+        _entry(
+            f"job-{index}",
+            created_at=f"2026-11-23T10:00:0{index}+00:00",
+            finished_at=f"2026-11-24T10:00:0{index}+00:00",
+        )
+        for index in range(5)
+    ]
+
+
+def test_filter_entries_offset_and_time_bounds() -> None:
+    entries = _paged_entries()
+    first, cursor1, total = filter_entries(entries, limit=2, page=1)
+    second, _, total2 = filter_entries(entries, limit=2, page=2)
+    third, _, _ = filter_entries(entries, limit=2, page=3)
+    assert total == total2 == 5
+    assert [e.job_id for e in first] == ["job-4", "job-3"]
+    assert [e.job_id for e in second] == ["job-2", "job-1"]
+    assert [e.job_id for e in third] == ["job-0"]
+    assert cursor1  # page 路径仍生成兼容游标
+    assert filter_entries(entries, limit=2, page=99)[0] == []
+
+    created = filter_entries(
+        entries,
+        created_from="2026-11-23T10:00:02+00:00",
+        created_to="2026-11-23T10:00:04+00:00",
+    )
+    assert [e.job_id for e in created[0]] == ["job-3", "job-2"]
+    assert created[2] == 2
+
+    finished = filter_entries(
+        entries,
+        finished_from="2026-11-24T10:00:02+00:00",
+        finished_to="2026-11-24T10:00:04+00:00",
+    )
+    assert [e.job_id for e in finished[0]] == ["job-3", "job-2"]
+
+    # 没有完成时间的记录不参与完成时间区间。
+    mixed = _paged_entries() + [_entry("job-nofinish", finished_at="")]
+    no_finish = filter_entries(mixed, finished_from="2026-11-24T10:00:00+00:00")
+    assert all(entry.job_id != "job-nofinish" for entry in no_finish[0])
+
+
+def test_both_backends_offset_and_time_parity(tmp_path: Path) -> None:
+    entries = _paged_entries()
+    for backend in (InMemoryIndexBackend(), SQLiteIndexBackend(tmp_path / "index.sqlite")):
+        try:
+            backend.rebuild(entries)
+            first, _, total = backend.query(limit=2, page=1)
+            second, _, _ = backend.query(limit=2, page=2)
+            assert total == 5
+            assert [e.job_id for e in first] == ["job-4", "job-3"]
+            assert [e.job_id for e in second] == ["job-2", "job-1"]
+            assert backend.query(limit=2, page=99)[0] == []
+
+            created = backend.query(
+                created_from="2026-11-23T10:00:02+00:00",
+                created_to="2026-11-23T10:00:04+00:00",
+            )
+            finished = backend.query(
+                finished_from="2026-11-24T10:00:02+00:00",
+                finished_to="2026-11-24T10:00:04+00:00",
+            )
+            assert [e.job_id for e in created[0]] == ["job-3", "job-2"]
+            assert [e.job_id for e in finished[0]] == ["job-3", "job-2"]
+
+            with pytest.raises(ValueError):
+                backend.query(cursor="ignored", page=2)
+        finally:
+            backend.close()
+
+
+def test_finished_to_only_excludes_empty_finished_at(tmp_path: Path) -> None:
+    """只给结束边界时，空完成时间的旧任务也必须被排除（两后端同口径）。"""
+    entries = [
+        _entry("job-nofinish", finished_at=""),
+        _entry("job-finished", finished_at="2026-11-24T12:00:00+00:00"),
+    ]
+    for backend in (InMemoryIndexBackend(), SQLiteIndexBackend(tmp_path / "index.sqlite")):
+        try:
+            backend.rebuild(entries)
+            result = backend.query(finished_to="2026-11-25T00:00:00+00:00")
+            assert [entry.job_id for entry in result[0]] == ["job-finished"]
+            assert result[2] == 1
+        finally:
+            backend.close()
+
+
+def test_build_entry_extracts_and_normalizes_finished_at(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    path = _write_job(
+        state_dir,
+        "job-finished",
+        created_at="2026-11-23T10:00:00+08:00",
+        finished_at="2026-11-24T12:00:00Z",
+    )
+    entry = build_entry(path)
+    assert entry is not None
+    assert entry.created_at == "2026-11-23T02:00:00+00:00"
+    assert entry.finished_at == "2026-11-24T12:00:00+00:00"
+
+    legacy = build_entry(_write_job(state_dir, "job-legacy"))
+    assert legacy is not None and legacy.finished_at == ""
+
+
+def test_schema_v2_rebuild_restores_finished_at_column(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.sqlite"
+    backend = SQLiteIndexBackend(path)
+    backend.upsert(_entry(finished_at="2026-11-24T12:00:00+00:00"))
+    backend.close()
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE meta SET value='999' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+    reopened = SQLiteIndexBackend(path)
+    try:
+        assert reopened.fingerprints() == {}  # 版本不符触发重建
+        reopened.upsert(_entry(finished_at="2026-11-24T12:00:00+00:00"))
+        rows, _, total = reopened.query()
+        assert total == 1
+        assert rows[0].finished_at == "2026-11-24T12:00:00+00:00"
+    finally:
+        reopened.close()
